@@ -1,4 +1,12 @@
 
+## 0.21.1 - 2026-11-29
+
+### Fixed
+- Scope version reads to the caller
+- Check ownership before state on retract
+
+
+
 ## 0.21.0 - 2026-11-26
 
 ### Added
