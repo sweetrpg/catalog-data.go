@@ -99,7 +99,7 @@ func recordsToClean(c context.Context, refs []string) ([]string, error) {
 func cleanCurrentVersion(c context.Context, recordID string, refs []string, actingUserID string) (*ChangedVolume, error) {
 	for range replaceAttempts {
 		meta, err := getVolumeMeta(c, recordID)
-		if err != nil || meta == nil {
+		if err != nil || meta == nil || !isPublished(meta.CurrentVersion) {
 			return nil, err
 		}
 		current, err := getVolumeVersion(c, recordID, meta.CurrentVersion)

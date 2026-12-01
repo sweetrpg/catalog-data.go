@@ -101,7 +101,7 @@ func GetStudio(c context.Context, id string) (*vo.StudioVO, error) {
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		return nil, nil
 	}
 	version, err := studioVersioning.getVersion(c, id, meta.CurrentVersion)
