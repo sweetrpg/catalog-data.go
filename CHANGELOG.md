@@ -1,4 +1,11 @@
 
+## 0.21.2 - 2026-12-01
+
+### Fixed
+- Search and index tag names
+
+
+
 ## 0.21.1 - 2026-11-29
 
 ### Fixed
