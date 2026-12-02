@@ -11,7 +11,6 @@ import (
 	"github.com/sweetrpg/catalog-objects.go/models"
 	"github.com/sweetrpg/mongodb.go/database"
 	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
@@ -24,7 +23,7 @@ var reservedResubmitFields = map[string]bool{
 	"_id": true, "record_id": true, "version": true, "state": true, "base_version": true,
 	"submitted_by": true, "submitted_at": true, "submission_id": true, "reviewed_by": true,
 	"reviewed_at": true, "review_note": true, "resulting_version": true, "claim": true,
-	"base_credits": true, "accept_record": true, "resubmitted_from": true,
+	"base_credits": true, "accept_record": true, "resubmitted_from": true, "resubmitted_to": true,
 }
 
 // transition moves one version from any of fromStates to toState with one conditional write, so
@@ -193,28 +192,59 @@ func ResubmitSubmission(c context.Context, entityType, recordID string, version 
 		sid = fmt.Sprint(old["_id"])
 	}
 
-	// A concurrent resubmit can take the version number first; the next pass then finds its
-	// version as the sibling.
-	for range 3 {
-		v, found, err := resubmitSibling(c, coll, recordID, version)
-		if err != nil {
+	v, found, err := resubmitSibling(c, coll, recordID, version)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		if old["state"] != string(models.VersionStateReturned) {
+			return 0, fmt.Errorf("%s version %d: %w", recordID, version, ErrWrongState)
+		}
+		if v, err = reserveResubmitVersion(c, coll, ref, old); err != nil {
 			return 0, err
 		}
-		if !found {
-			if old["state"] != string(models.VersionStateReturned) {
-				return 0, fmt.Errorf("%s version %d: %w", recordID, version, ErrWrongState)
-			}
-			v, err = insertResubmission(c, coll, old, sid, version, changes)
-			if mongo.IsDuplicateKeyError(err) {
-				continue
-			}
-			if err != nil {
-				return 0, err
-			}
+		// The child's _id comes from its parent, so callers that reserved the same number
+		// can't both insert it, with or without a unique index on (record_id, version).
+		if err := insertResubmission(c, coll, old, sid, v, changes); err != nil && !mongo.IsDuplicateKeyError(err) {
+			return 0, err
 		}
-		return v, settleResubmit(c, coll, ref, submitter, v)
 	}
-	return 0, ErrConcurrentAccept
+	return v, settleResubmit(c, coll, ref, submitter, v)
+}
+
+// reserveResubmitVersion fixes the number a returned version's resubmission gets, with one
+// conditional write on the returned version, so concurrent and repeated calls agree on it.
+func reserveResubmitVersion(c context.Context, coll *mongo.Collection, ref VersionRef, old bson.M) (int, error) {
+	switch n := old["resubmitted_to"].(type) {
+	case int32:
+		return int(n), nil
+	case int64:
+		return int(n), nil
+	}
+	next, err := nextVersionInCollection(c, coll, ref.RecordID)
+	if err != nil {
+		return 0, err
+	}
+	res, err := coll.UpdateOne(c, append(ref.filter(),
+		bson.E{Key: "state", Value: string(models.VersionStateReturned)},
+		bson.E{Key: "resubmitted_to", Value: bson.D{{Key: "$exists", Value: false}}}),
+		bson.D{{Key: "$set", Value: bson.D{{Key: "resubmitted_to", Value: next}}}})
+	if err != nil {
+		return 0, err
+	}
+	if res.MatchedCount == 1 {
+		return next, nil
+	}
+	var cur struct {
+		To *int `bson:"resubmitted_to"`
+	}
+	if err := coll.FindOne(c, ref.filter()).Decode(&cur); err != nil {
+		return 0, err
+	}
+	if cur.To == nil {
+		return 0, fmt.Errorf("%s version %d: %w", ref.RecordID, ref.Version, ErrWrongState)
+	}
+	return *cur.To, nil
 }
 
 // resubmitSibling finds the version an earlier resubmit of this version already made.
@@ -229,26 +259,22 @@ func resubmitSibling(c context.Context, coll *mongo.Collection, recordID string,
 	return sibling.Version, err == nil, err
 }
 
-func insertResubmission(c context.Context, coll *mongo.Collection, old bson.M, sid string, from int, changes bson.M) (int, error) {
-	next, err := nextVersionInCollection(c, coll, fmt.Sprint(old["record_id"]))
-	if err != nil {
-		return 0, err
-	}
+func insertResubmission(c context.Context, coll *mongo.Collection, old bson.M, sid string, version int, changes bson.M) error {
 	fresh := bson.M{}
 	for k, v := range old {
 		fresh[k] = v
 	}
-	for _, k := range []string{"reviewed_by", "reviewed_at", "review_note", "resulting_version", "claim", "accept_record"} {
+	for _, k := range []string{"reviewed_by", "reviewed_at", "review_note", "resulting_version", "claim", "accept_record", "resubmitted_to"} {
 		delete(fresh, k)
 	}
 	for k, v := range changes {
 		fresh[k] = v
 	}
-	fresh["_id"], fresh["version"] = primitive.NewObjectID().Hex(), next
+	fresh["_id"], fresh["version"] = fmt.Sprint(old["_id"])+"-r", version
 	fresh["state"], fresh["submitted_at"], fresh["submission_id"] = string(models.VersionStateSubmitted), time.Now(), sid
-	fresh["resubmitted_from"] = from
-	_, err = coll.InsertOne(c, fresh)
-	return next, err
+	fresh["resubmitted_from"] = old["version"]
+	_, err := coll.InsertOne(c, fresh)
+	return err
 }
 
 // settleResubmit withdraws the returned version in favor of newVersion. Another resubmit may have
