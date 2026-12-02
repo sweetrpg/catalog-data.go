@@ -177,7 +177,7 @@ func AddPendingVolume(c context.Context, volume *vo.VolumeVO, submittedBy string
 
 // acceptFirstVolumePublication is acceptFirstPublication for a volume. liveCoverAssetId and
 // liveSampleAssetIds carry promoted staged assets, as in AcceptVolumeVersion.
-func acceptFirstVolumePublication(c context.Context, id string, version int, submitted *models.VolumeVersion, selectedFields []string, reviewedBy string, reviewNote *string, liveCoverAssetId *string, liveSampleAssetIds []string) (*vo.VolumeVersionVO, []string, error) {
+func acceptFirstVolumePublication(c context.Context, id string, version int, submitted *models.VolumeVersion, selectedFields []string, reviewedBy string, reviewNote *string, liveCoverAssetId *string, liveSampleAssetIds []string, links *LinkReview) (*vo.VolumeVersionVO, []string, error) {
 	meta, err := getVolumeMeta(c, id)
 	if err != nil {
 		return nil, nil, err
@@ -202,6 +202,14 @@ func acceptFirstVolumePublication(c context.Context, id string, version int, sub
 	if err != nil {
 		return nil, nil, err
 	}
+	var kept *linkLists
+	if links != nil && !links.Vetoes.empty() {
+		l, err := firstPublicationLinks(submitted, links.Vetoes)
+		if err != nil {
+			return nil, nil, err
+		}
+		kept = &l
+	}
 	now := time.Now()
 	update := append(firstPublicationFields(reviewedBy, now, reviewNote),
 		bson.E{Key: "staged_cover_asset_id", Value: nil},
@@ -210,6 +218,14 @@ func acceptFirstVolumePublication(c context.Context, id string, version int, sub
 		update = append(update,
 			bson.E{Key: "system_ids", Value: submitted.SystemIds},
 			bson.E{Key: "system_titles", Value: submitted.SystemTitles})
+	}
+	if kept != nil {
+		submitted.PublisherIds, submitted.StudioIds, submitted.LicenseIds, submitted.PendingCredits = kept.Publishers, kept.Studios, kept.Licenses, kept.Credits
+		update = append(update,
+			bson.E{Key: "publisher_ids", Value: kept.Publishers},
+			bson.E{Key: "studio_ids", Value: kept.Studios},
+			bson.E{Key: "license_ids", Value: kept.Licenses},
+			bson.E{Key: "pending_credits", Value: kept.Credits})
 	}
 	if liveCoverAssetId != nil {
 		update = append(update, bson.E{Key: "cover_asset_id", Value: *liveCoverAssetId})

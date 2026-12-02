@@ -1,10 +1,15 @@
 package data
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/sweetrpg/catalog-objects.go/models"
+	"github.com/sweetrpg/mongodb.go/database"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 // ErrStaleReview is returned when a veto names a link the submission doesn't add or remove
@@ -136,27 +141,46 @@ func diffList[T comparable](items, minus []T) []T {
 
 func diffIDs(items, minus []string) []string { return diffList(items, minus) }
 
+// ErrCurrentCreditsRequired is returned when a link review gives no current credits. Merging
+// against a missing list would drop every credit the volume has.
+var ErrCurrentCreditsRequired = errors.New("current credits are required to merge credits")
+
+// ErrConcurrentAccept is returned when another accept moved the volume's current version first.
+// Nothing of this accept is published; the reviewer reloads and decides again. catalog-api maps
+// it to 409 stale_review.
+var ErrConcurrentAccept = fmt.Errorf("another accept changed the volume: %w", ErrStaleReview)
+
+// creditsField is the pseudo-field that selects a submission's credit changes in selectedFields.
+const creditsField = "credits"
+
 // LinkReview is what a reviewer adds when accepting a volume whose links changed.
+//
+// Vetoes are checked against the submission's stored base only. A live change since the base
+// doesn't make a veto stale here; the review token catalog-api checks covers that.
 type LinkReview struct {
 	Vetoes LinkVetoes
 	// CurrentCredits are the volume's credits now; contributions aren't versioned, so the caller
-	// reads them.
-	CurrentCredits []models.Credit
+	// reads them. Required, and nil is refused rather than read as "no credits". A retry after a
+	// crash passes the credits as they now stand: an addition already present and a removal
+	// already gone are no-ops, so the merge gives the same result.
+	CurrentCredits *[]models.Credit
 }
 
-// linkFields are the version fields mergeVolumeLinks takes over from the whole-field comparison.
-var linkFields = map[string]bool{"publisher_ids": true, "studio_ids": true, "license_ids": true}
-
 // mergeVolumeLinks writes the merged link lists onto derived and returns target without them, so
-// the field loop doesn't also compare them whole. A selection that leaves a list out leaves it
-// unmerged. Credits merge when the submission stored any.
-func mergeVolumeLinks(derived, submitted, base, current *models.VolumeVersion, target []string, r LinkReview) ([]string, error) {
+// the field loop doesn't also compare them whole. A list merges only if the selection includes it
+// (target) and the submission changed it. Credits merge when selectedFields is nil or names
+// "credits"; otherwise they stay as they are now. An unchanged submission has PendingCredits equal
+// to BaseCredits, which merges as no change.
+func mergeVolumeLinks(derived, submitted, base, current *models.VolumeVersion, target, selectedFields []string, r LinkReview) ([]string, error) {
+	if r.CurrentCredits == nil {
+		return nil, ErrCurrentCreditsRequired
+	}
 	b := linkLists{base.PublisherIds, base.StudioIds, base.LicenseIds, submitted.BaseCredits}
 	s := linkLists{submitted.PublisherIds, submitted.StudioIds, submitted.LicenseIds, submitted.PendingCredits}
 	if err := checkVetoesFit(b, s, r.Vetoes); err != nil {
 		return nil, err
 	}
-	merged := mergeLinks(b, s, linkLists{current.PublisherIds, current.StudioIds, current.LicenseIds, r.CurrentCredits}, r.Vetoes)
+	merged := mergeLinks(b, s, linkLists{current.PublisherIds, current.StudioIds, current.LicenseIds, *r.CurrentCredits}, r.Vetoes)
 	rest := target[:0:0]
 	for _, f := range target {
 		switch f {
@@ -170,6 +194,41 @@ func mergeVolumeLinks(derived, submitted, base, current *models.VolumeVersion, t
 			rest = append(rest, f)
 		}
 	}
-	derived.PendingCredits, derived.BaseCredits = merged.Credits, nil
+	derived.BaseCredits = nil
+	if selectedFields == nil || slices.Contains(selectedFields, creditsField) {
+		derived.PendingCredits = merged.Credits
+	} else {
+		derived.PendingCredits = *r.CurrentCredits
+	}
 	return rest, nil
+}
+
+// firstPublicationLinks is the submission's link lists with the vetoed additions left out. A
+// never-published record has no base and nothing live, so it publishes whole minus the vetoes.
+func firstPublicationLinks(submitted *models.VolumeVersion, v LinkVetoes) (linkLists, error) {
+	s := linkLists{submitted.PublisherIds, submitted.StudioIds, submitted.LicenseIds, submitted.PendingCredits}
+	if err := checkVetoesFit(linkLists{}, s, v); err != nil {
+		return linkLists{}, err
+	}
+	return mergeLinks(linkLists{}, s, linkLists{}, v), nil
+}
+
+// moveVolumePointer moves a volume's current-version pointer from one version to another and
+// refuses with ErrConcurrentAccept if another accept moved it first. It is the commit point of an
+// accept.
+func moveVolumePointer(c context.Context, id string, from, to int, actingUserID string) error {
+	res, err := database.Db.Collection(volumeMetaCollection).UpdateOne(c,
+		bson.D{{Key: "_id", Value: id}, {Key: "current_version", Value: from}},
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "current_version", Value: to},
+			{Key: "updated_at", Value: time.Now()},
+			{Key: "updated_by", Value: actingUserID},
+		}}})
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return ErrConcurrentAccept
+	}
+	return nil
 }

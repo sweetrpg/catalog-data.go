@@ -68,4 +68,5 @@ func TestCheckVetoesFit(t *testing.T) {
 	assert.ErrorIs(t, checkVetoesFit(base, sub, LinkVetoes{AddedPublisherIDs: []string{"zzz"}}), ErrStaleReview)
 	assert.ErrorIs(t, checkVetoesFit(base, sub, LinkVetoes{RemovedPublisherIDs: []string{"b"}}), ErrStaleReview)
 	assert.ErrorIs(t, checkVetoesFit(base, sub, LinkVetoes{AddedPersonIDs: []string{"p1"}}), ErrStaleReview)
+	assert.ErrorIs(t, checkVetoesFit(base, sub, LinkVetoes{RemovedCredits: []models.Credit{{PersonID: "p9", Role: "x"}}}), ErrStaleReview)
 }

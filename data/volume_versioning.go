@@ -317,7 +317,7 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		return nil, nil, fmt.Errorf("volume %s: version %d not found", id, version)
 	}
 	if submitted.BaseVersion == nil {
-		return acceptFirstVolumePublication(c, id, version, submitted, selectedFields, reviewedBy, reviewNote, liveCoverAssetId, liveSampleAssetIds)
+		return acceptFirstVolumePublication(c, id, version, submitted, selectedFields, reviewedBy, reviewNote, liveCoverAssetId, liveSampleAssetIds, links)
 	}
 	if submitted.State != models.VersionStateSubmitted {
 		return nil, nil, fmt.Errorf("volume %s: version %d is not submitted (state: %s)", id, version, submitted.State)
@@ -341,13 +341,19 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 
 	now := time.Now()
 
-	if selectedFields == nil && *submitted.BaseVersion == meta.CurrentVersion && (links == nil || links.Vetoes.empty()) {
+	resumed := meta.CurrentVersion == version
+	if selectedFields == nil && (resumed || *submitted.BaseVersion == meta.CurrentVersion) && (links == nil || links.Vetoes.empty()) {
 		filtered, err := filterDeletedSystems(c, submitted)
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := archiveVolumeVersion(c, id, meta.CurrentVersion); err != nil {
-			return nil, nil, err
+		// The pointer moves first: it is the commit point, and a second accept of another
+		// submission of this volume loses here. A crash after it leaves the pointer on a submitted
+		// version; accepting again finishes the rest.
+		if !resumed {
+			if err := moveVolumePointer(c, id, meta.CurrentVersion, version, reviewedBy); err != nil {
+				return nil, nil, err
+			}
 		}
 		submitted.State = models.VersionStateLive
 		submitted.ReviewedBy = &reviewedBy
@@ -379,7 +385,7 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		if err := setVolumeVersionState(c, id, version, update); err != nil {
 			return nil, nil, err
 		}
-		if err := setVolumeMetaCurrentVersion(c, id, version, reviewedBy); err != nil {
+		if err := archiveVolumeVersion(c, id, *submitted.BaseVersion); err != nil {
 			return nil, nil, err
 		}
 		return volumeVersionModelToVO(c, submitted), nil, nil
@@ -412,7 +418,7 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 	var conflicts []string
 	var accepted []string
 	if links != nil {
-		target, err = mergeVolumeLinks(&derived, &proposed, baseVersion, current, target, *links)
+		target, err = mergeVolumeLinks(&derived, &proposed, baseVersion, current, target, selectedFields, *links)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -455,13 +461,20 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		derived.SampleAssetIds = liveSampleAssetIds
 	}
 
+	// The unique (record_id, version) index refuses a number another accept took; the conditional
+	// pointer move refuses a derivation from a version that is no longer current. Either way
+	// nothing is published, and a derived version that lost is removed.
 	if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, derived); err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			return nil, nil, ErrConcurrentAccept
+		}
+		return nil, nil, err
+	}
+	if err := moveVolumePointer(c, id, meta.CurrentVersion, nextVersion, reviewedBy); err != nil {
+		_, _ = database.Db.Collection(volumeVersionCollection).DeleteOne(context.WithoutCancel(c), bson.D{{Key: "_id", Value: derived.ID}})
 		return nil, nil, err
 	}
 	if err := archiveVolumeVersion(c, id, meta.CurrentVersion); err != nil {
-		return nil, nil, err
-	}
-	if err := setVolumeMetaCurrentVersion(c, id, nextVersion, reviewedBy); err != nil {
 		return nil, nil, err
 	}
 	if err := setVolumeVersionState(c, id, version, bson.D{
