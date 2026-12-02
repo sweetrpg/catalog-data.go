@@ -16,13 +16,6 @@ func newSubmissionID() string { return primitive.NewObjectID().Hex() }
 
 type slotIDKey struct{}
 
-// ContextWithSlotID makes the next submission written with the returned context take slotID as
-// its submission ID, so a submission made from a draft reservation counts under the
-// reservation's slot and a crash between the two writes counts once.
-func ContextWithSlotID(c context.Context, slotID string) context.Context {
-	return context.WithValue(c, slotIDKey{}, slotID)
-}
-
 // submissionIDFor is the ID a new submission gets: the slot of its draft reservation if the
 // context carries one, otherwise a new one.
 func submissionIDFor(c context.Context) string {

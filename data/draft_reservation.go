@@ -57,7 +57,8 @@ type DraftRequest struct {
 }
 
 // EnsureDraftReservationIndexes creates the unique (user, type) index that gives a user one draft
-// of each type. Safe to call on every startup.
+// of each type. It must run at startup: without it concurrent reserves can each insert, and the
+// one-draft rule fails open. Safe to call on every startup.
 func EnsureDraftReservationIndexes(c context.Context) error {
 	_, err := database.Db.Collection(draftReservationCollection).Indexes().CreateOne(c, mongo.IndexModel{
 		Keys:    bson.D{{Key: "user_id", Value: 1}, {Key: "type", Value: 1}},
@@ -92,9 +93,69 @@ func CountSlots(c context.Context, entityType, userID string) (int64, error) {
 	}
 	slots := setOf(ids)
 	for _, d := range drafts {
-		slots[d.SlotID] = true
+		if slots[d.SlotID] {
+			continue
+		}
+		// A reservation whose slot belongs to a closed submission of the user is a leak from a
+		// submit whose release failed; it stops holding a slot.
+		closed, err := database.Db.Collection(collection).CountDocuments(c, bson.D{{Key: "submitted_by", Value: userID},
+			{Key: "$or", Value: bson.A{bson.D{{Key: "submission_id", Value: d.SlotID}}, bson.D{{Key: "_id", Value: d.SlotID}}}}})
+		if err != nil {
+			return 0, err
+		}
+		if closed == 0 {
+			slots[d.SlotID] = true
+		}
 	}
 	return int64(len(slots)), nil
+}
+
+// WithinSlotLimit runs a submission and, as with draft reservations, checks strictly: it recounts
+// the user's slots afterwards and withdraws what submit made if the user is over limit
+// (ErrSlotLimit). A check before the write can be passed by two racing requests; this one can't.
+// submit returns the record and version it created. A limit of zero or less means none.
+func WithinSlotLimit(c context.Context, entityType, userID string, limit int, submit func() (recordID string, version int, err error)) error {
+	recordID, version, err := submit()
+	if err != nil || limit <= 0 {
+		return err
+	}
+	n, err := CountSlots(c, entityType, userID)
+	if err == nil && n > int64(limit) {
+		err = ErrSlotLimit
+	}
+	if err != nil {
+		if werr := WithdrawSubmission(context.WithoutCancel(c), entityType, recordID, version, userID); werr != nil {
+			return fmt.Errorf("%w (and withdrawing the submission failed: %v)", err, werr)
+		}
+	}
+	return err
+}
+
+// ContextForDraft returns a context that makes the next submission take a draft reservation's
+// slot, so the submission counts under the reservation and a failed release counts once. The
+// reservation must be the user's, live, of this type, and not already the slot of an open
+// submission: a revision of a returned submission resubmits it, it doesn't start a new one.
+func ContextForDraft(c context.Context, entityType, userID, reservationID string) (context.Context, error) {
+	d, err := GetLiveDraft(c, reservationID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if d.Type != entityType {
+		return nil, ErrDraftInvalid
+	}
+	open, err := userHasOpenSlot(c, entityType, userID, d.SlotID)
+	if err != nil {
+		return nil, err
+	}
+	if open {
+		return nil, ErrDraftInvalid
+	}
+	return context.WithValue(c, slotIDKey{}, d.SlotID), nil
+}
+
+func userHasOpenSlot(c context.Context, entityType, userID, slotID string) (bool, error) {
+	ids, err := openSubmissionIDs(c, reviewCollections[entityType], userID)
+	return setOf(ids)[slotID], err
 }
 
 // ReserveDraft gives the user a draft slot. A user has one draft per type: reserving again for the
@@ -109,6 +170,16 @@ func ReserveDraft(c context.Context, r DraftRequest) (*DraftReservation, error) 
 	if r.UserID == "" || r.RecordID == "" || r.TTL <= 0 {
 		return nil, errors.New("a draft needs a user, a record, and a positive lifetime")
 	}
+	if r.SlotID != "" {
+		// A caller-chosen slot must be one of the user's own open submissions, or a draft could
+		// share a slot it doesn't hold.
+		if open, err := userHasOpenSlot(c, r.EntityType, r.UserID, r.SlotID); err != nil || !open {
+			if err == nil {
+				err = ErrDraftInvalid
+			}
+			return nil, err
+		}
+	}
 	coll := database.Db.Collection(draftReservationCollection)
 	for range 3 {
 		var existing DraftReservation
@@ -118,7 +189,11 @@ func ReserveDraft(c context.Context, r DraftRequest) (*DraftReservation, error) 
 			if existing.RecordID != r.RecordID {
 				return nil, ErrDraftExists
 			}
-			return renewDraft(c, existing.ID, r.UserID, r.TTL)
+			d, err := renewDraft(c, existing.ID, r.UserID, r.TTL)
+			if errors.Is(err, ErrDraftInvalid) {
+				continue // it expired between the read and the renew
+			}
+			return d, err
 		case err == nil:
 			// Only the exact expired reservation is removed, so a fresh one isn't.
 			if _, err := coll.DeleteOne(c, bson.D{{Key: "_id", Value: existing.ID}, {Key: "expires_at", Value: existing.ExpiresAt}}); err != nil {

@@ -1,6 +1,7 @@
 package data
 
 import (
+	"sync"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -116,7 +117,9 @@ func (s *FirstPublicationTestSuite) TestSubmittingFromADraftTakesItsSlotAndCount
 			u := s.draftUser("alice")
 			d, err := s.reserve(typ, u, NewRecord, "", 0)
 			require.NoError(s.T(), err)
-			id, err := typ.addPending(ContextWithSlotID(s.T().Context(), d.SlotID), u)
+			ctx, err := ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+			require.NoError(s.T(), err)
+			id, err := typ.addPending(ctx, u)
 			require.NoError(s.T(), err)
 			s.track(typ, *id)
 			assert.Equal(s.T(), d.SlotID, s.versionDocAt(typ, *id, 1)["submission_id"])
@@ -176,4 +179,113 @@ func (s *FirstPublicationTestSuite) TestAResubmitNumberTakenBetweenTheCheckAndTh
 		assert.EqualValues(s.T(), 3, s.versionDocAt(typ, id, 1)["resulting_version"])
 		assert.Equal(s.T(), int64(3), s.docCount(typ, id), "no second version at number 2")
 	})
+}
+
+func (s *FirstPublicationTestSuite) TestAMadeUpOrForeignOrClosedSlotIDIsRefused() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		u := s.draftUser("alice")
+		slot := s.versionDocAt(typ, id, 1)["submission_id"].(string)
+		_, err := s.reserve(typ, u, id, "made-up", 5)
+		assert.ErrorIs(s.T(), err, ErrDraftInvalid)
+		_, err = s.reserve(typ, s.draftUser("bob"), id, slot, 5)
+		assert.ErrorIs(s.T(), err, ErrDraftInvalid, "another user's slot")
+		require.NoError(s.T(), WithdrawSubmission(ctx, typ.name, id, 1, "alice"))
+		_, err = s.reserve(typ, u, id, slot, 5)
+		assert.ErrorIs(s.T(), err, ErrDraftInvalid, "a closed submission's slot")
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestContextForDraftRefusesWhatWouldShareAnOpenSubmissionsSlot() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		u := s.draftUser("alice")
+		slot := s.versionDocAt(typ, id, 1)["submission_id"].(string)
+		revising, err := s.reserve(typ, u, id, slot, 1)
+		require.NoError(s.T(), err)
+		_, err = ContextForDraft(s.T().Context(), typ.name, u, revising.ID)
+		assert.ErrorIs(s.T(), err, ErrDraftInvalid, "a revision draft doesn't start a new submission")
+		_, err = ContextForDraft(s.T().Context(), "other", u, revising.ID)
+		assert.ErrorIs(s.T(), err, ErrDraftInvalid)
+		_, err = ContextForDraft(s.T().Context(), typ.name, "bob", revising.ID)
+		assert.ErrorIs(s.T(), err, ErrDraftInvalid)
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestAReservationLeftBehindBySubmittingStopsHoldingASlot() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			u := s.draftUser("alice")
+			d, err := s.reserve(typ, u, NewRecord, "", 0)
+			require.NoError(s.T(), err)
+			ctx, err := ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+			require.NoError(s.T(), err)
+			id, err := typ.addPending(ctx, u)
+			require.NoError(s.T(), err)
+			s.track(typ, *id)
+			// The release failed; the submission is later withdrawn.
+			require.NoError(s.T(), WithdrawSubmission(s.T().Context(), typ.name, *id, 1, u))
+			assert.Equal(s.T(), int64(0), s.slots(typ, u))
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestTwoReservesForDifferentRecordsLeaveOneDraft() {
+	s.eachType(func(typ firstPublicationType, _ string) {
+		u := s.draftUser("draft-two")
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Add(1)
+			go func() { defer wg.Done(); _, errs[i] = s.reserve(typ, u, []string{"rec-a", "rec-b"}[i], "", 0) }()
+		}
+		wg.Wait()
+		assert.Equal(s.T(), int64(1), s.slots(typ, u))
+		assert.True(s.T(), (errs[0] == nil) != (errs[1] == nil), "%v %v", errs[0], errs[1])
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestReserveAndSubmitRacingAtTheLimitNeverLeaveTheUserOver() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			u := s.draftUser("draft-race")
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); _, _ = s.reserve(typ, u, NewRecord, "", 1) }()
+			go func() {
+				defer wg.Done()
+				_ = WithinSlotLimit(s.T().Context(), typ.name, u, 1, func() (string, int, error) {
+					id, err := typ.addPending(s.T().Context(), u)
+					if id != nil {
+						s.track(typ, *id)
+						return *id, 1, err
+					}
+					return "", 0, err
+				})
+			}()
+			wg.Wait()
+			assert.LessOrEqual(s.T(), s.slots(typ, u), int64(1))
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestWithinSlotLimitWithdrawsASubmissionThatPutsTheUserOver() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			u := "draft-over"
+			var ids []string
+			submit := func() (string, int, error) {
+				id, err := typ.addPending(s.T().Context(), u)
+				if id != nil {
+					ids = append(ids, *id)
+					s.track(typ, *id)
+					return *id, 1, err
+				}
+				return "", 0, err
+			}
+			require.NoError(s.T(), WithinSlotLimit(s.T().Context(), typ.name, u, 1, submit))
+			assert.ErrorIs(s.T(), WithinSlotLimit(s.T().Context(), typ.name, u, 1, submit), ErrSlotLimit)
+			assert.Equal(s.T(), int64(1), s.slots(typ, u))
+			assert.Equal(s.T(), "withdrawn", s.versionDocAt(typ, ids[1], 1)["state"])
+		})
+	}
 }
