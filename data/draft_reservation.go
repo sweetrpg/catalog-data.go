@@ -40,6 +40,8 @@ type DraftReservation struct {
 	SlotID    string    `bson:"slot_id"`
 	ExpiresAt time.Time `bson:"expires_at"`
 	CreatedAt time.Time `bson:"created_at"`
+	// ClaimedAt is set while a submission is being made from the draft; see ContextForDraft.
+	ClaimedAt *time.Time `bson:"claimed_at,omitempty"`
 }
 
 // DraftRequest is a request to reserve a draft slot.
@@ -113,7 +115,9 @@ func CountSlots(c context.Context, entityType, userID string) (int64, error) {
 // WithinSlotLimit runs a submission and, as with draft reservations, checks strictly: it recounts
 // the user's slots afterwards and withdraws what submit made if the user is over limit
 // (ErrSlotLimit). A check before the write can be passed by two racing requests; this one can't.
-// submit returns the record and version it created. A limit of zero or less means none.
+// submit returns the record and version it created. A limit of zero or less means none. The
+// withdraw can return ErrReviewInProgress if a reviewer claims the new version in that instant;
+// the user is then briefly over until the review finishes.
 func WithinSlotLimit(c context.Context, entityType, userID string, limit int, submit func() (recordID string, version int, err error)) error {
 	recordID, version, err := submit()
 	if err != nil || limit <= 0 {
@@ -135,22 +139,44 @@ func WithinSlotLimit(c context.Context, entityType, userID string, limit int, su
 // slot, so the submission counts under the reservation and a failed release counts once. The
 // reservation must be the user's, live, of this type, and not already the slot of an open
 // submission: a revision of a returned submission resubmits it, it doesn't start a new one.
+//
+// It is single-use: one conditional write marks the reservation claimed, so of several parallel
+// submits (a double click) only one gets a context; the rest get ErrDraftInvalid. If the submit
+// fails, call UnclaimDraft so the draft can be submitted again; otherwise the claim lapses with
+// the reservation's expiry. A retry after a crash between the submission and ReleaseDraft gets
+// ErrDraftInvalid, so the caller finds the existing submission by its slot ID (the reservation's
+// SlotID) instead of retrying.
 func ContextForDraft(c context.Context, entityType, userID, reservationID string) (context.Context, error) {
-	d, err := GetLiveDraft(c, reservationID, userID)
+	var d DraftReservation
+	err := database.Db.Collection(draftReservationCollection).FindOneAndUpdate(c, bson.D{
+		{Key: "_id", Value: reservationID}, {Key: "user_id", Value: userID}, {Key: "type", Value: entityType},
+		{Key: "expires_at", Value: bson.D{{Key: "$gt", Value: time.Now()}}},
+		{Key: "claimed_at", Value: bson.D{{Key: "$exists", Value: false}}},
+	}, bson.D{{Key: "$set", Value: bson.D{{Key: "claimed_at", Value: time.Now()}}}},
+		options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrDraftInvalid
+	}
 	if err != nil {
 		return nil, err
-	}
-	if d.Type != entityType {
-		return nil, ErrDraftInvalid
 	}
 	open, err := userHasOpenSlot(c, entityType, userID, d.SlotID)
-	if err != nil {
+	if err != nil || open {
+		_ = UnclaimDraft(context.WithoutCancel(c), reservationID, userID)
+		if err == nil {
+			err = ErrDraftInvalid
+		}
 		return nil, err
 	}
-	if open {
-		return nil, ErrDraftInvalid
-	}
 	return context.WithValue(c, slotIDKey{}, d.SlotID), nil
+}
+
+// UnclaimDraft clears the claim ContextForDraft made, after a submit that failed.
+func UnclaimDraft(c context.Context, reservationID, userID string) error {
+	_, err := database.Db.Collection(draftReservationCollection).UpdateOne(c,
+		bson.D{{Key: "_id", Value: reservationID}, {Key: "user_id", Value: userID}},
+		bson.D{{Key: "$unset", Value: bson.D{{Key: "claimed_at", Value: ""}}}})
+	return err
 }
 
 func userHasOpenSlot(c context.Context, entityType, userID, slotID string) (bool, error) {

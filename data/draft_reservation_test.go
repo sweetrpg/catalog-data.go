@@ -289,3 +289,55 @@ func (s *FirstPublicationTestSuite) TestWithinSlotLimitWithdrawsASubmissionThatP
 		})
 	}
 }
+
+func (s *FirstPublicationTestSuite) TestParallelSubmitsFromOneDraftMakeOneSubmission() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			u := s.draftUser("draft-double")
+			d, err := s.reserve(typ, u, NewRecord, "", 0)
+			require.NoError(s.T(), err)
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			won := 0
+			for range 5 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					ctx, err := ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+					if err != nil {
+						assert.ErrorIs(s.T(), err, ErrDraftInvalid)
+						return
+					}
+					id, err := typ.addPending(ctx, u)
+					if err == nil && id != nil {
+						s.track(typ, *id)
+						mu.Lock()
+						won++
+						mu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+			assert.Equal(s.T(), 1, won)
+			assert.Equal(s.T(), int64(1), s.slots(typ, u))
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestAFailedSubmitCanBeRetriedAfterUnclaiming() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			u := s.draftUser("draft-unclaim")
+			d, err := s.reserve(typ, u, NewRecord, "", 0)
+			require.NoError(s.T(), err)
+			_, err = ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+			require.NoError(s.T(), err)
+			_, err = ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+			assert.ErrorIs(s.T(), err, ErrDraftInvalid, "claimed")
+			require.NoError(s.T(), UnclaimDraft(s.T().Context(), d.ID, u))
+			_, err = ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+			assert.NoError(s.T(), err)
+			assert.Equal(s.T(), int64(1), s.slots(typ, u), "a claimed draft still counts")
+		})
+	}
+}
