@@ -80,3 +80,81 @@ func (s *FirstPublicationTestSuite) TestUnknownTypeIsRefused() {
 	_, err := CountOpenSubmissions(s.T().Context(), "system", "alice")
 	assert.Error(s.T(), err)
 }
+
+func (s *FirstPublicationTestSuite) TestALegacyVersionAndAnIDVersionCountSeparately() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			legacy := s.pending(typ)
+			s.pending(typ)
+			_, err := database.Db.Collection(typ.versionCollection).UpdateOne(s.T().Context(),
+				bson.D{{Key: "record_id", Value: legacy}}, bson.D{{Key: "$unset", Value: bson.D{{Key: "submission_id", Value: ""}}}})
+			require.NoError(s.T(), err)
+			assert.Equal(s.T(), int64(2), s.openCount(typ, "alice"))
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestAnotherUsersOpenVersionsDontCount() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			s.pending(typ)
+			_, err := typ.addPending(s.T().Context(), "bob")
+			require.NoError(s.T(), err)
+			assert.Equal(s.T(), int64(1), s.openCount(typ, "alice"))
+			assert.Equal(s.T(), int64(1), s.openCount(typ, "bob"))
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestCountsAreIndependentPerType() {
+	types := firstPublicationTypes()
+	for _, typ := range types[:2] {
+		s.pending(typ)
+	}
+	for i, typ := range types {
+		want := int64(0)
+		if i < 2 {
+			want = 1
+		}
+		assert.Equal(s.T(), want, s.openCount(typ, "alice"), typ.name)
+	}
+}
+
+// submissionIDSeenBy reads version 1 as reader and returns its submission ID.
+func (s *FirstPublicationTestSuite) submissionIDSeenBy(typ firstPublicationType, id string, r VersionReader) string {
+	ctx := s.T().Context()
+	switch typ.name {
+	case "publisher":
+		v, err := GetPublisherVersion(ctx, id, 1, r)
+		require.NoError(s.T(), err)
+		return v.SubmissionID
+	case "studio":
+		v, err := GetStudioVersion(ctx, id, 1, r)
+		require.NoError(s.T(), err)
+		return v.SubmissionID
+	case "person":
+		v, err := GetPersonVersion(ctx, id, 1, r)
+		require.NoError(s.T(), err)
+		return v.SubmissionID
+	case "license":
+		v, err := GetLicenseVersion(ctx, id, 1, r)
+		require.NoError(s.T(), err)
+		return v.SubmissionID
+	}
+	v, err := GetVolumeVersion(ctx, id, 1, r)
+	require.NoError(s.T(), err)
+	return v.SubmissionID
+}
+
+func (s *FirstPublicationTestSuite) TestSubmissionIDIsHiddenFromNonOwners() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			id := s.pending(typ)
+			require.NoError(s.T(), typ.accept(s.T().Context(), id, nil, "rita"))
+			assert.NotEmpty(s.T(), s.submissionIDSeenBy(typ, id, VersionReader{UserID: "alice"}), "owner")
+			assert.NotEmpty(s.T(), s.submissionIDSeenBy(typ, id, VersionReader{UserID: "rita", Reviewer: true}), "reviewer")
+			assert.Empty(s.T(), s.submissionIDSeenBy(typ, id, VersionReader{UserID: "bob"}), "other user")
+			assert.Empty(s.T(), s.submissionIDSeenBy(typ, id, VersionReader{}), "signed out")
+		})
+	}
+}

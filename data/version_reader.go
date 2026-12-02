@@ -50,7 +50,7 @@ func (r VersionReader) redactLifecycle(l *vo.VersionLifecycleVO) {
 	}
 	l.ReviewedBy = nil
 	if !r.owns(l.SubmittedBy) {
-		l.SubmittedBy, l.ReviewNote = "", nil
+		l.SubmittedBy, l.ReviewNote, l.SubmissionID = "", nil, ""
 	}
 }
 
@@ -60,7 +60,7 @@ func (r VersionReader) redactVolume(v *vo.VolumeVersionVO) {
 	}
 	v.ReviewedBy = nil
 	if !r.owns(v.SubmittedBy) {
-		v.SubmittedBy, v.ReviewNote = "", nil
+		v.SubmittedBy, v.ReviewNote, v.SubmissionID = "", nil, ""
 		v.StagedCoverAssetId, v.StagedSampleAssetIds = nil, nil
 	}
 }
