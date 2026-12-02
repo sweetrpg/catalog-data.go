@@ -109,26 +109,16 @@ func claimForReview(c context.Context, collection, id string, version int, by st
 	return func() { releaseClaims(context.WithoutCancel(c), collection, refs, token) }, nil
 }
 
-// withdrawUnclaimed sets a submitted, unclaimed version to withdrawn if submitter owns it. The
-// state, ownership, and claim checks are the write's filter, so a review that claimed the version
+// withdrawUnclaimed sets a submitted, unclaimed version to withdrawn if submitter owns it, with
+// the same conditional write every lifecycle transition uses. A review that claimed the version
 // first wins and the retract is refused with ErrReviewInProgress.
 func withdrawUnclaimed(c context.Context, collection string, ref VersionRef, submitter string) error {
-	filter := append(ref.filter(),
-		bson.E{Key: "state", Value: string(models.VersionStateSubmitted)},
-		bson.E{Key: "submitted_by", Value: submitter},
-		bson.E{Key: "claim", Value: bson.D{{Key: "$exists", Value: false}}})
-	res, err := database.Db.Collection(collection).UpdateOne(c, filter,
-		bson.D{{Key: "$set", Value: bson.D{{Key: "state", Value: string(models.VersionStateWithdrawn)}}}})
-	if err != nil {
-		return err
+	err := transitionIn(c, collection, ref, submitter, []models.VersionState{models.VersionStateSubmitted},
+		bson.D{{Key: "state", Value: string(models.VersionStateWithdrawn)}})
+	if errors.Is(err, ErrWrongState) {
+		return errNotClaimable
 	}
-	if res.MatchedCount == 1 {
-		return nil
-	}
-	if err := claimRefusal(c, collection, ref); !errors.Is(err, errClaimMissing) {
-		return err
-	}
-	return ErrVersionNotFound
+	return err
 }
 
 // reviewCollections maps the entity type names CancelReviewClaim accepts to version collections.

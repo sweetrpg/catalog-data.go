@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/sweetrpg/catalog-objects.go/models"
@@ -22,6 +24,7 @@ var reservedResubmitFields = map[string]bool{
 	"_id": true, "record_id": true, "version": true, "state": true, "base_version": true,
 	"submitted_by": true, "submitted_at": true, "submission_id": true, "reviewed_by": true,
 	"reviewed_at": true, "review_note": true, "resulting_version": true, "claim": true,
+	"base_credits": true, "accept_record": true,
 }
 
 // transition moves one version from any of fromStates to toState with one conditional write, so
@@ -32,6 +35,10 @@ func transition(c context.Context, entityType string, ref VersionRef, owner stri
 	if !ok {
 		return fmt.Errorf("unknown entity type %q", entityType)
 	}
+	return transitionIn(c, collection, ref, owner, fromStates, set)
+}
+
+func transitionIn(c context.Context, collection string, ref VersionRef, owner string, fromStates []models.VersionState, set bson.D) error {
 	states := make(bson.A, len(fromStates))
 	for i, s := range fromStates {
 		states[i] = string(s)
@@ -101,19 +108,55 @@ func WithdrawSubmission(c context.Context, entityType, recordID string, version 
 		bson.D{{Key: "state", Value: string(models.VersionStateWithdrawn)}})
 }
 
+// versionModels are the persistence models whose fields a resubmission may change.
+var versionModels = map[string]any{
+	"volume": models.VolumeVersion{}, "publisher": models.PublisherVersion{}, "studio": models.StudioVersion{},
+	"person": models.PersonVersion{}, "license": models.LicenseVersion{},
+}
+
+// resubmittableFields are the stored field names of an entity type's version model, less the
+// lifecycle fields. A resubmission's changes may name only these, so a typo or a client-sent field
+// can't be written into the document.
+func resubmittableFields(entityType string) map[string]bool {
+	fields := map[string]bool{}
+	t := reflect.TypeOf(versionModels[entityType])
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		name, opts, _ := strings.Cut(f.Tag.Get("bson"), ",")
+		switch {
+		case name == "-", strings.Contains(opts, "inline"):
+			continue
+		case name == "":
+			name = strings.ToLower(f.Name)
+		}
+		if !reservedResubmitFields[name] {
+			fields[name] = true
+		}
+	}
+	return fields
+}
+
 // ResubmitSubmission turns a submitter's returned version into a new submitted version of the same
-// record with the same submission ID and base, then marks the returned one withdrawn. changes
-// overrides fields of the copy (never the lifecycle fields). Both writes are safe to repeat: the
-// two versions share a submission ID, so a crash between them counts once, and calling again
-// finds the new version and finishes the withdraw instead of adding a third. It returns the new
-// version's number.
+// record with the same submission ID and base, then marks the returned one withdrawn and points
+// its resulting_version at the new one. changes overrides content fields of the copy; naming a
+// lifecycle field or one the entity's version doesn't have is refused. The new version keeps the
+// returned one's base_version and staged assets unless changes replaces them, so a resubmitted
+// edit of a published record still merges against the version it started from.
+//
+// Both writes are safe to repeat: the two versions share a submission ID, so a crash between them
+// counts once, and calling again finds the new version and finishes the withdraw instead of adding
+// a third. A repeat after it finished returns the same version number while that version is still
+// submitted. If the submitter withdrew the returned version meanwhile, the new version is removed
+// (if no review has touched it) and the call returns ErrWrongState. It returns the new version's
+// number.
 func ResubmitSubmission(c context.Context, entityType, recordID string, version int, submitter string, changes bson.M) (int, error) {
 	collection, ok := reviewCollections[entityType]
 	if !ok {
 		return 0, fmt.Errorf("unknown entity type %q", entityType)
 	}
+	allowed := resubmittableFields(entityType)
 	for k := range changes {
-		if reservedResubmitFields[k] {
+		if !allowed[k] {
 			return 0, fmt.Errorf("resubmit: field %q can't be changed", k)
 		}
 	}
@@ -132,26 +175,45 @@ func ResubmitSubmission(c context.Context, entityType, recordID string, version 
 		sid = fmt.Sprint(old["_id"])
 	}
 
-	// A new version of this submission already exists: a repeat after a crash.
+	// A concurrent resubmit can take the version number first; the next pass then finds its
+	// version as the sibling.
+	for range 3 {
+		v, found, err := resubmitSibling(c, coll, recordID, sid, version)
+		if err != nil {
+			return 0, err
+		}
+		if !found {
+			if old["state"] != string(models.VersionStateReturned) {
+				return 0, fmt.Errorf("%s version %d: %w", recordID, version, ErrWrongState)
+			}
+			v, err = insertResubmission(c, coll, old, sid, changes)
+			if mongo.IsDuplicateKeyError(err) {
+				continue
+			}
+			if err != nil {
+				return 0, err
+			}
+		}
+		return v, settleResubmit(c, coll, ref, submitter, v)
+	}
+	return 0, ErrConcurrentAccept
+}
+
+// resubmitSibling finds the submitted version a repeated resubmit already made.
+func resubmitSibling(c context.Context, coll *mongo.Collection, recordID, sid string, after int) (int, bool, error) {
 	var sibling struct {
 		Version int `bson:"version"`
 	}
-	err = coll.FindOne(c, bson.D{{Key: "record_id", Value: recordID}, {Key: "submission_id", Value: sid},
-		{Key: "state", Value: string(models.VersionStateSubmitted)}, {Key: "version", Value: bson.D{{Key: "$gt", Value: version}}}}).Decode(&sibling)
-	if err == nil {
-		return sibling.Version, finishResubmit(c, coll, ref, submitter)
+	err := coll.FindOne(c, bson.D{{Key: "record_id", Value: recordID}, {Key: "submission_id", Value: sid},
+		{Key: "state", Value: string(models.VersionStateSubmitted)}, {Key: "version", Value: bson.D{{Key: "$gt", Value: after}}}}).Decode(&sibling)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, false, nil
 	}
-	if !errors.Is(err, mongo.ErrNoDocuments) {
-		return 0, err
-	}
+	return sibling.Version, err == nil, err
+}
 
-	if old["state"] != string(models.VersionStateReturned) {
-		return 0, fmt.Errorf("%s version %d: %w", recordID, version, ErrWrongState)
-	}
-	if _, claimed := old["claim"]; claimed {
-		return 0, fmt.Errorf("%s version %d: %w", recordID, version, ErrReviewInProgress)
-	}
-	next, err := nextVersionInCollection(c, coll, recordID)
+func insertResubmission(c context.Context, coll *mongo.Collection, old bson.M, sid string, changes bson.M) (int, error) {
+	next, err := nextVersionInCollection(c, coll, fmt.Sprint(old["record_id"]))
 	if err != nil {
 		return 0, err
 	}
@@ -167,22 +229,36 @@ func ResubmitSubmission(c context.Context, entityType, recordID string, version 
 	}
 	fresh["_id"], fresh["version"] = primitive.NewObjectID().Hex(), next
 	fresh["state"], fresh["submitted_at"], fresh["submission_id"] = string(models.VersionStateSubmitted), time.Now(), sid
-	if _, err := coll.InsertOne(c, fresh); err != nil {
-		if mongo.IsDuplicateKeyError(err) {
-			return 0, ErrConcurrentAccept
-		}
-		return 0, err
-	}
-	return next, finishResubmit(c, coll, ref, submitter)
+	_, err = coll.InsertOne(c, fresh)
+	return next, err
 }
 
-// finishResubmit marks the returned version superseded. It does nothing if that already happened.
-func finishResubmit(c context.Context, coll *mongo.Collection, ref VersionRef, submitter string) error {
-	_, err := coll.UpdateOne(c, append(ref.filter(),
+// settleResubmit withdraws the returned version in favor of newVersion. Another resubmit may have
+// done that already, which resulting_version shows; anything else (the submitter withdrew it
+// first) means the new version has no returned parent, so it is removed unless a review took it.
+func settleResubmit(c context.Context, coll *mongo.Collection, ref VersionRef, submitter string, newVersion int) error {
+	res, err := coll.UpdateOne(c, append(ref.filter(),
 		bson.E{Key: "state", Value: string(models.VersionStateReturned)},
 		bson.E{Key: "submitted_by", Value: submitter}),
-		bson.D{{Key: "$set", Value: bson.D{{Key: "state", Value: string(models.VersionStateWithdrawn)}}}})
-	return err
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "state", Value: string(models.VersionStateWithdrawn)},
+			{Key: "resulting_version", Value: newVersion},
+		}}})
+	if err != nil || res.MatchedCount == 1 {
+		return err
+	}
+	n, err := coll.CountDocuments(c, append(ref.filter(),
+		bson.E{Key: "state", Value: string(models.VersionStateWithdrawn)},
+		bson.E{Key: "resulting_version", Value: newVersion}))
+	if err != nil || n == 1 {
+		return err
+	}
+	_, err = coll.DeleteOne(c, bson.D{{Key: "record_id", Value: ref.RecordID}, {Key: "version", Value: newVersion},
+		{Key: "state", Value: string(models.VersionStateSubmitted)}, {Key: "claim", Value: bson.D{{Key: "$exists", Value: false}}}})
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%s version %d: %w", ref.RecordID, ref.Version, ErrWrongState)
 }
 
 func nextVersionInCollection(c context.Context, coll *mongo.Collection, recordID string) (int, error) {
