@@ -14,6 +14,17 @@ import (
 // count each submission once however many of its versions are open at the same moment.
 func newSubmissionID() string { return primitive.NewObjectID().Hex() }
 
+type slotIDKey struct{}
+
+// submissionIDFor is the ID a new submission gets: the slot of its draft reservation if the
+// context carries one, otherwise a new one.
+func submissionIDFor(c context.Context) string {
+	if id, ok := c.Value(slotIDKey{}).(string); ok && id != "" {
+		return id
+	}
+	return newSubmissionID()
+}
+
 // openSubmissionStates are the states that hold a slot: under review, or returned for changes
 // (by a reviewer, or pulled back by its submitter).
 var openSubmissionStates = bson.A{string(models.VersionStateSubmitted), string(models.VersionStateReturned)}
@@ -31,27 +42,33 @@ func CountOpenSubmissions(c context.Context, entityType, userID string) (int64, 
 }
 
 func countOpenSubmissions(c context.Context, collection, userID string) (int64, error) {
+	ids, err := openSubmissionIDs(c, collection, userID)
+	return int64(len(ids)), err
+}
+
+// openSubmissionIDs are the distinct slot IDs of a user's open submissions in one collection.
+func openSubmissionIDs(c context.Context, collection, userID string) ([]string, error) {
 	pipeline := bson.A{
 		bson.D{{Key: "$match", Value: bson.D{
 			{Key: "submitted_by", Value: userID},
 			{Key: "state", Value: bson.D{{Key: "$in", Value: openSubmissionStates}}},
 		}}},
 		bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: bson.D{{Key: "$ifNull", Value: bson.A{"$submission_id", "$_id"}}}}}}},
-		bson.D{{Key: "$count", Value: "slots"}},
 	}
 	cur, err := database.Db.Collection(collection).Aggregate(c, pipeline)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer func() { _ = cur.Close(c) }()
 	var out []struct {
-		Slots int64 `bson:"slots"`
+		ID string `bson:"_id"`
 	}
 	if err := cur.All(c, &out); err != nil {
-		return 0, err
+		return nil, err
 	}
-	if len(out) == 0 {
-		return 0, nil
+	ids := make([]string, len(out))
+	for i, o := range out {
+		ids[i] = o.ID
 	}
-	return out[0].Slots, nil
+	return ids, nil
 }

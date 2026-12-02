@@ -47,7 +47,7 @@ func (cfg entityVersioningConfig[T]) addPendingEntity(c context.Context, entity 
 	lc.BaseVersion = nil
 	lc.SubmittedBy = submittedBy
 	lc.SubmittedAt = now
-	lc.SubmissionID = newSubmissionID()
+	lc.SubmissionID = submissionIDFor(c)
 
 	if _, err := database.Insert[T](cfg.versionCollection, *entity); err != nil {
 		removeOrphanMeta(c, cfg.metaCollection, metaID)
@@ -169,7 +169,7 @@ func AddPendingVolume(c context.Context, volume *vo.VolumeVO, submittedBy string
 	version.BaseVersion = nil
 	version.SubmittedBy = submittedBy
 	version.SubmittedAt = now
-	version.SubmissionID = newSubmissionID()
+	version.SubmissionID = submissionIDFor(c)
 	if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, version); err != nil {
 		removeOrphanMeta(c, volumeMetaCollection, metaID)
 		return nil, err
