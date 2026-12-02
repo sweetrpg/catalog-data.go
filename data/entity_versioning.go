@@ -249,7 +249,7 @@ func (cfg entityVersioningConfig[T]) ensureIndexes(c context.Context) error {
 			return fmt.Errorf("%s: create %s index: %w", cfg.typeName, field, err)
 		}
 	}
-	return nil
+	return cfg.ensureNameMatchIndex(c)
 }
 
 func (cfg entityVersioningConfig[T]) getMeta(c context.Context, id string) (*models.EntityMeta, error) {

@@ -41,6 +41,10 @@ func EnsureVolumeVersioningIndexes(ctx context.Context) error {
 		return fmt.Errorf("volumes: create record_id+state index: %w", err)
 	}
 
+	if err := ensureVolumePendingIndexes(ctx); err != nil {
+		return err
+	}
+
 	if err := EnsureDeletedSystemIndexes(ctx); err != nil {
 		return fmt.Errorf("volumes: create deleted system indexes: %w", err)
 	}
