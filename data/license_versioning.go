@@ -113,7 +113,7 @@ func GetLicense(c context.Context, id string) (*vo.LicenseVO, error) {
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		return nil, nil
 	}
 	version, err := licenseVersioning.getVersion(c, id, meta.CurrentVersion)

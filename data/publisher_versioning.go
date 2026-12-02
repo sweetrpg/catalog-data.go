@@ -104,7 +104,7 @@ func GetPublisher(c context.Context, id string) (*vo.PublisherVO, error) {
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		return nil, nil
 	}
 	version, err := publisherVersioning.getVersion(c, id, meta.CurrentVersion)

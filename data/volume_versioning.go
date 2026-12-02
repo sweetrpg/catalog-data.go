@@ -552,7 +552,7 @@ func SetCurrentVolumeVersion(c context.Context, id string, version int, actingUs
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		return nil, nil
 	}
 

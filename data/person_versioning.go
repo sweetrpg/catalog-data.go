@@ -99,7 +99,7 @@ func GetPerson(c context.Context, id string) (*vo.PersonVO, error) {
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		return nil, nil
 	}
 	version, err := personVersioning.getVersion(c, id, meta.CurrentVersion)
