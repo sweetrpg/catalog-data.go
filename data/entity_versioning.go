@@ -612,7 +612,7 @@ func (cfg entityVersioningConfig[T]) setCurrentVersion(c context.Context, id str
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		return nil, nil
 	}
 	target, err := cfg.getVersion(c, id, version)

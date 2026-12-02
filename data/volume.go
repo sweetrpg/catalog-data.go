@@ -190,7 +190,7 @@ func GetVolume(c context.Context, id string) (*vo.VolumeVO, error) {
 		logging.Logger.Error(fmt.Sprintf("Error while querying database for VolumeMeta: %+v", err))
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		logging.Logger.Info(fmt.Sprintf("Volume not found for ID: %s", id))
 		return nil, nil
 	}
