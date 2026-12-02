@@ -441,6 +441,9 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 		return nil, nil, fmt.Errorf("%s %s: version %d not found", cfg.typeName, id, version)
 	}
 	submittedLC := cfg.lifecycle(submitted)
+	if submittedLC.BaseVersion == nil {
+		return cfg.acceptFirstPublication(c, id, version, submitted, selectedFields, reviewedBy, reviewNote)
+	}
 	if submittedLC.State != models.VersionStateSubmitted {
 		return nil, nil, fmt.Errorf("%s %s: version %d is not submitted (state: %s)", cfg.typeName, id, version, submittedLC.State)
 	}

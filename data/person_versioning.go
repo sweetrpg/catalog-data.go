@@ -93,6 +93,13 @@ func AddPerson(c context.Context, person *vo.PersonVO) (*string, error) {
 	return personVersioning.addEntity(c, &version, person.CreatedBy)
 }
 
+// AddPendingPerson creates a person a submitter proposed; it stays unpublished until a reviewer
+// accepts it.
+func AddPendingPerson(c context.Context, person *vo.PersonVO, submittedBy string) (*string, error) {
+	version := personVersionFields(person)
+	return personVersioning.addPendingEntity(c, &version, submittedBy)
+}
+
 // GetPerson returns the flattened view of a person.
 func GetPerson(c context.Context, id string) (*vo.PersonVO, error) {
 	meta, err := personVersioning.getMeta(c, id)

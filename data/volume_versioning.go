@@ -292,11 +292,11 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 	if submitted == nil {
 		return nil, nil, fmt.Errorf("volume %s: version %d not found", id, version)
 	}
+	if submitted.BaseVersion == nil {
+		return acceptFirstVolumePublication(c, id, version, submitted, selectedFields, reviewedBy, reviewNote, liveCoverAssetId, liveSampleAssetIds)
+	}
 	if submitted.State != models.VersionStateSubmitted {
 		return nil, nil, fmt.Errorf("volume %s: version %d is not submitted (state: %s)", id, version, submitted.State)
-	}
-	if submitted.BaseVersion == nil {
-		return nil, nil, fmt.Errorf("volume %s: version %d has no base version to review against", id, version)
 	}
 
 	meta, err := getVolumeMeta(c, id)
