@@ -207,46 +207,56 @@ func ResubmitSubmission(c context.Context, entityType, recordID string, version 
 	return v, settleResubmit(c, coll, ref, submitter, v)
 }
 
+// beforeResubmitInsert is replaced in tests to take a number between the check and the insert;
+// such tests must not use t.Parallel().
+var beforeResubmitInsert = func() {}
+
 // reserveAndInsert reserves a number for the resubmission and writes the version at it. The
 // child's _id comes from its parent, so callers that reserved the same number can't both insert
-// it, with or without a unique index on (record_id, version). A reservation whose number another
-// version has since taken is dropped and a new one made, so the resubmission is never recorded as
-// a version it isn't.
+// it. A reservation whose number another version has taken is dropped and a new one made, so the
+// returned version is never recorded as a version it isn't.
+//
+// The production collections have a unique (record_id, version) index (see the Ensure*Indexes
+// functions), which makes two versions at one number impossible. Without it, as in the test
+// database, the check after the insert still removes the child, but two writers landing on the
+// same number at the same instant can each remove their own and have to retry.
 func reserveAndInsert(c context.Context, coll *mongo.Collection, ref VersionRef, old bson.M, sid string, changes bson.M) (int, error) {
-	childID := fmt.Sprint(old["_id"]) + "-r"
 	for range 3 {
 		v, err := reserveResubmitVersion(c, coll, ref, old)
 		if err != nil {
 			return 0, err
 		}
-		taken, err := versionTaken(c, coll, ref.RecordID, v, childID)
+		taken, err := insertUnlessTaken(c, coll, old, sid, v, changes)
 		if err != nil {
 			return 0, err
 		}
 		if !taken {
-			err = insertResubmission(c, coll, old, sid, v, changes)
-			if err == nil {
-				return v, nil
-			}
-			if !mongo.IsDuplicateKeyError(err) {
-				return 0, err
-			}
-			// Either our child is already there or another version holds the number.
-			if taken, err = versionTaken(c, coll, ref.RecordID, v, childID); err != nil {
-				return 0, err
-			}
-			if !taken {
-				return v, nil
-			}
+			return v, nil
 		}
-		if taken {
-			if err := dropReservation(c, coll, ref, v); err != nil {
-				return 0, err
-			}
-			delete(old, "resubmitted_to")
+		if err := dropReservation(c, coll, ref, v); err != nil {
+			return 0, err
 		}
+		delete(old, "resubmitted_to")
 	}
 	return 0, ErrConcurrentAccept
+}
+
+// insertUnlessTaken writes the child at number v and reports whether another version holds that
+// number, checking before and after the write. If another does, the child is removed.
+func insertUnlessTaken(c context.Context, coll *mongo.Collection, old bson.M, sid string, v int, changes bson.M) (bool, error) {
+	recordID, childID := fmt.Sprint(old["record_id"]), fmt.Sprint(old["_id"])+"-r"
+	if taken, err := versionTaken(c, coll, recordID, v, childID); taken || err != nil {
+		return taken, err
+	}
+	beforeResubmitInsert()
+	if err := insertResubmission(c, coll, old, sid, v, changes); err != nil && !mongo.IsDuplicateKeyError(err) {
+		return false, err
+	}
+	taken, err := versionTaken(c, coll, recordID, v, childID)
+	if taken {
+		_, err = coll.DeleteOne(c, bson.D{{Key: "_id", Value: childID}})
+	}
+	return taken, err
 }
 
 // versionTaken reports whether a version other than childID exists at number v.

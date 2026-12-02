@@ -393,7 +393,7 @@ func (cfg entityVersioningConfig[T]) createVersionWithSubmission(c context.Conte
 	lc.SubmittedAt = submittedAt
 	lc.SubmissionID = ""
 	if state == models.VersionStateSubmitted {
-		lc.SubmissionID = newSubmissionID()
+		lc.SubmissionID = submissionIDFor(c)
 	}
 
 	if _, err := database.Insert[T](cfg.versionCollection, *entity); err != nil {

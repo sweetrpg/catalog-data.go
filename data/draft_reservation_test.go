@@ -1,0 +1,179 @@
+package data
+
+import (
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/sweetrpg/mongodb.go/database"
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+// draftUser is a user whose reservations are removed when the test ends.
+func (s *FirstPublicationTestSuite) draftUser(name string) string {
+	require.NoError(s.T(), EnsureDraftReservationIndexes(s.T().Context()))
+	s.T().Cleanup(func() {
+		_, _ = database.Db.Collection(draftReservationCollection).DeleteMany(s.T().Context(), bson.M{"user_id": name})
+	})
+	return name
+}
+
+func (s *FirstPublicationTestSuite) reserve(typ firstPublicationType, user, record, slot string, limit int) (*DraftReservation, error) {
+	return ReserveDraft(s.T().Context(), DraftRequest{UserID: user, EntityType: typ.name, RecordID: record, SlotID: slot, TTL: time.Hour, Limit: limit})
+}
+
+func (s *FirstPublicationTestSuite) slots(typ firstPublicationType, user string) int64 {
+	n, err := CountSlots(s.T().Context(), typ.name, user)
+	require.NoError(s.T(), err)
+	return n
+}
+
+func (s *FirstPublicationTestSuite) TestAReservationHoldsASlotUntilReleased() {
+	s.eachType(func(typ firstPublicationType, _ string) {
+		u := s.draftUser("draft-hold")
+		d, err := s.reserve(typ, u, NewRecord, "", 0)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), int64(1), s.slots(typ, u))
+		require.NoError(s.T(), ReleaseDraft(s.T().Context(), d.ID, u))
+		assert.Equal(s.T(), int64(0), s.slots(typ, u))
+		assert.NoError(s.T(), ReleaseDraft(s.T().Context(), d.ID, u), "releasing twice is fine")
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestAUserHasOneDraftPerType() {
+	s.eachType(func(typ firstPublicationType, _ string) {
+		u := s.draftUser("draft-one")
+		first, err := s.reserve(typ, u, "rec-1", "", 0)
+		require.NoError(s.T(), err)
+		again, err := s.reserve(typ, u, "rec-1", "", 0)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), first.ID, again.ID, "the same record gets the same reservation")
+		assert.Equal(s.T(), first.SlotID, again.SlotID)
+		_, err = s.reserve(typ, u, "rec-2", "", 0)
+		assert.ErrorIs(s.T(), err, ErrDraftExists)
+		assert.Equal(s.T(), int64(1), s.slots(typ, u))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestAnExpiredReservationIsReplacedAndNeverCounts() {
+	s.eachType(func(typ firstPublicationType, _ string) {
+		u := s.draftUser("draft-expired")
+		d, err := s.reserve(typ, u, "rec-1", "", 0)
+		require.NoError(s.T(), err)
+		_, err = database.Db.Collection(draftReservationCollection).UpdateOne(s.T().Context(), bson.M{"_id": d.ID},
+			bson.M{"$set": bson.M{"expires_at": time.Now().Add(-time.Minute)}})
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), int64(0), s.slots(typ, u), "expired without waiting for a cleanup job")
+		_, err = RenewDraft(s.T().Context(), d.ID, u, time.Hour)
+		assert.ErrorIs(s.T(), err, ErrDraftInvalid)
+
+		fresh, err := s.reserve(typ, u, "rec-2", "", 0)
+		require.NoError(s.T(), err, "another record is fine once the old one expired")
+		assert.NotEqual(s.T(), d.ID, fresh.ID)
+		assert.Equal(s.T(), int64(1), s.slots(typ, u))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestRenewRestartsTheExpiryForTheOwnerOnly() {
+	s.eachType(func(typ firstPublicationType, _ string) {
+		u := s.draftUser("draft-renew")
+		d, err := s.reserve(typ, u, NewRecord, "", 0)
+		require.NoError(s.T(), err)
+		renewed, err := RenewDraft(s.T().Context(), d.ID, u, 48*time.Hour)
+		require.NoError(s.T(), err)
+		assert.True(s.T(), renewed.ExpiresAt.After(d.ExpiresAt))
+		_, err = RenewDraft(s.T().Context(), d.ID, "someone-else", time.Hour)
+		assert.ErrorIs(s.T(), err, ErrDraftInvalid)
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestADraftOverTheLimitIsRefusedAndLeavesNothing() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		// alice holds one slot through the pending submission.
+		_, err := s.reserve(typ, "alice", NewRecord, "", 1)
+		assert.ErrorIs(s.T(), err, ErrSlotLimit)
+		assert.Equal(s.T(), int64(1), s.slots(typ, "alice"))
+		n, err := database.Db.Collection(draftReservationCollection).CountDocuments(s.T().Context(), bson.M{"user_id": "alice", "type": typ.name})
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), int64(0), n)
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestADraftRevisingASubmissionCountsOnceAtTheLimit() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		u := s.draftUser("alice")
+		slot := s.versionDocAt(typ, id, 1)["submission_id"].(string)
+		d, err := s.reserve(typ, u, id, slot, 1)
+		require.NoError(s.T(), err, "carrying the submission's slot needs no free one")
+		assert.Equal(s.T(), slot, d.SlotID)
+		assert.Equal(s.T(), int64(1), s.slots(typ, u))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestSubmittingFromADraftTakesItsSlotAndCountsOnce() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			u := s.draftUser("alice")
+			d, err := s.reserve(typ, u, NewRecord, "", 0)
+			require.NoError(s.T(), err)
+			id, err := typ.addPending(ContextWithSlotID(s.T().Context(), d.SlotID), u)
+			require.NoError(s.T(), err)
+			s.track(typ, *id)
+			assert.Equal(s.T(), d.SlotID, s.versionDocAt(typ, *id, 1)["submission_id"])
+			assert.Equal(s.T(), int64(1), s.slots(typ, u), "a crash before the release counts once")
+			require.NoError(s.T(), ReleaseDraft(s.T().Context(), d.ID, u))
+			assert.Equal(s.T(), int64(1), s.slots(typ, u))
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestPullBackNeedsALiveReservationForTheSubmissionsSlot() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		u := s.draftUser("alice")
+		err := PullBackSubmissionWithDraft(ctx, typ.name, id, 1, u, "missing")
+		assert.ErrorIs(s.T(), err, ErrDraftInvalid)
+
+		other, err := s.reserve(typ, u, id, "", 0)
+		require.NoError(s.T(), err)
+		assert.ErrorIs(s.T(), PullBackSubmissionWithDraft(ctx, typ.name, id, 1, u, other.ID), ErrDraftInvalid, "wrong slot")
+		assert.Equal(s.T(), "submitted", s.versionDocAt(typ, id, 1)["state"])
+		require.NoError(s.T(), ReleaseDraft(ctx, other.ID, u))
+
+		slot := s.versionDocAt(typ, id, 1)["submission_id"].(string)
+		d, err := s.reserve(typ, u, id, slot, 0)
+		require.NoError(s.T(), err)
+		assert.ErrorIs(s.T(), PullBackSubmissionWithDraft(ctx, typ.name, id, 1, "bob", d.ID), ErrVersionNotFound)
+		require.NoError(s.T(), PullBackSubmissionWithDraft(ctx, typ.name, id, 1, u, d.ID))
+		assert.Equal(s.T(), "returned", s.versionDocAt(typ, id, 1)["state"])
+		assert.Equal(s.T(), int64(1), s.slots(typ, u))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestAResubmitNumberTakenBetweenTheCheckAndTheInsertGetsANewNumber() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"))
+		once := false
+		beforeResubmitInsert = func() {
+			if once {
+				return
+			}
+			once = true
+			other := s.versionDocAt(typ, id, 1)
+			other["_id"], other["version"], other["state"] = id+"-other", int32(2), "withdrawn"
+			delete(other, "resubmitted_to")
+			_, err := database.Db.Collection(typ.versionCollection).InsertOne(ctx, other)
+			require.NoError(s.T(), err)
+		}
+		s.T().Cleanup(func() { beforeResubmitInsert = func() {} })
+
+		v, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", nil)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), 3, v)
+		assert.Equal(s.T(), id+"-other", s.versionDocAt(typ, id, 2)["_id"])
+		assert.Equal(s.T(), "submitted", s.versionDocAt(typ, id, 3)["state"])
+		assert.EqualValues(s.T(), 3, s.versionDocAt(typ, id, 1)["resulting_version"])
+		assert.Equal(s.T(), int64(3), s.docCount(typ, id), "no second version at number 2")
+	})
+}
