@@ -131,7 +131,7 @@ func (cfg entityVersioningConfig[T]) collatedFind(c context.Context, filter bson
 	if err != nil {
 		return nil, err
 	}
-	defer cur.Close(c)
+	defer func() { _ = cur.Close(c) }()
 	var out []*T
 	for len(out) < limit && cur.Next(c) {
 		var v T
