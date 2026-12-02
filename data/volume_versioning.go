@@ -290,6 +290,20 @@ func intersectFields(fields, selected []string) []string {
 // version that goes live carries live ids rather than the version's own (still-unpromoted)
 // coverAssetId/sampleAssetIds.
 func AcceptVolumeVersion(c context.Context, id string, version int, selectedFields []string, reviewedBy string, reviewNote *string, liveCoverAssetId *string, liveSampleAssetIds []string) (*vo.VolumeVersionVO, []string, error) {
+	return acceptVolumeVersion(c, id, version, selectedFields, reviewedBy, reviewNote, liveCoverAssetId, liveSampleAssetIds, nil)
+}
+
+// AcceptVolumeVersionWithLinks is AcceptVolumeVersion for a submission that edits the volume's
+// publisher, studio, license, and credit links. Those four lists merge against the submission's
+// stored base instead of being compared as whole fields: its additions and removals apply to the
+// current version, minus the reviewer's vetoes, and live changes it didn't touch stay. A vetoed
+// submission publishes a derived version and is kept as partially_accepted. The derived version's
+// PendingCredits hold the merged credit list for the caller to apply.
+func AcceptVolumeVersionWithLinks(c context.Context, id string, version int, selectedFields []string, reviewedBy string, reviewNote *string, liveCoverAssetId *string, liveSampleAssetIds []string, links LinkReview) (*vo.VolumeVersionVO, []string, error) {
+	return acceptVolumeVersion(c, id, version, selectedFields, reviewedBy, reviewNote, liveCoverAssetId, liveSampleAssetIds, &links)
+}
+
+func acceptVolumeVersion(c context.Context, id string, version int, selectedFields []string, reviewedBy string, reviewNote *string, liveCoverAssetId *string, liveSampleAssetIds []string, links *LinkReview) (*vo.VolumeVersionVO, []string, error) {
 	release, err := claimForReview(c, volumeVersionCollection, id, version, reviewedBy)
 	if err != nil {
 		return nil, nil, err
@@ -327,7 +341,7 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 
 	now := time.Now()
 
-	if selectedFields == nil && *submitted.BaseVersion == meta.CurrentVersion {
+	if selectedFields == nil && *submitted.BaseVersion == meta.CurrentVersion && (links == nil || links.Vetoes.empty()) {
 		filtered, err := filterDeletedSystems(c, submitted)
 		if err != nil {
 			return nil, nil, err
@@ -397,6 +411,12 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 	derived := *current
 	var conflicts []string
 	var accepted []string
+	if links != nil {
+		target, err = mergeVolumeLinks(&derived, &proposed, baseVersion, current, target, *links)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	for _, field := range target {
 		if !sameFieldValue(volumeVersionFieldValue(current, field), volumeVersionFieldValue(baseVersion, field)) {
 			conflicts = append(conflicts, field)

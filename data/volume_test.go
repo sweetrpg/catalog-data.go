@@ -466,3 +466,61 @@ func (suite *VolumeDataTestSuite) TestSoftDeleteVolumeLifecycle() {
 func TestDbTestSuite(t *testing.T) {
 	suite.Run(t, new(VolumeDataTestSuite))
 }
+
+// submitLinkEdit stores a submitted version 2 of the seed volume that adds publisher "p-new" and
+// credit c1, starting from no credits.
+func (suite *VolumeDataTestSuite) submitLinkEdit() *models.VolumeVersion {
+	ctx := suite.T().Context()
+	base, err := getVolumeVersion(ctx, suite.seedVolumeID, 1)
+	assert.NoError(suite.T(), err)
+	sub := *base
+	one := 1
+	sub.ID, sub.Version, sub.State, sub.BaseVersion = "link-edit-v2", 2, models.VersionStateSubmitted, &one
+	sub.SubmittedBy = "submitter-1"
+	sub.PublisherIds = append(append([]string{}, base.PublisherIds...), "p-new")
+	sub.PendingCredits = []models.Credit{{PersonID: "person-1", Role: "author"}}
+	_, err = database.Insert[models.VolumeVersion](volumeVersionCollection, sub)
+	assert.NoError(suite.T(), err)
+	return &sub
+}
+
+func (suite *VolumeDataTestSuite) TestAcceptWithLinksVetoDerivesVersionWithoutLink() {
+	ctx := suite.T().Context()
+	suite.submitLinkEdit()
+
+	accepted, _, err := AcceptVolumeVersionWithLinks(ctx, suite.seedVolumeID, 2, nil, "editor-1", nil, nil, nil,
+		LinkReview{Vetoes: LinkVetoes{AddedPublisherIDs: []string{"p-new"}, AddedPersonIDs: []string{"person-1"}}})
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), 3, accepted.Version)
+	derived, err := getVolumeVersion(ctx, suite.seedVolumeID, 3)
+	assert.NoError(suite.T(), err)
+	assert.NotContains(suite.T(), derived.PublisherIds, "p-new")
+	assert.Empty(suite.T(), derived.PendingCredits)
+
+	sub, err := getVolumeVersion(ctx, suite.seedVolumeID, 2)
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), models.VersionStatePartiallyAccepted, sub.State)
+	assert.Equal(suite.T(), 3, *sub.ResultingVersion)
+}
+
+func (suite *VolumeDataTestSuite) TestAcceptWithLinksNoVetoPublishesSubmission() {
+	ctx := suite.T().Context()
+	suite.submitLinkEdit()
+
+	_, _, err := AcceptVolumeVersionWithLinks(ctx, suite.seedVolumeID, 2, nil, "editor-1", nil, nil, nil, LinkReview{})
+	assert.NoError(suite.T(), err)
+	live, err := getVolumeVersion(ctx, suite.seedVolumeID, 2)
+	assert.NoError(suite.T(), err)
+	assert.Contains(suite.T(), live.PublisherIds, "p-new")
+}
+
+func (suite *VolumeDataTestSuite) TestAcceptWithLinksVetoOfUnchangedLinkIsStale() {
+	suite.submitLinkEdit()
+
+	_, _, err := AcceptVolumeVersionWithLinks(suite.T().Context(), suite.seedVolumeID, 2, nil, "editor-1", nil, nil, nil,
+		LinkReview{Vetoes: LinkVetoes{AddedPublisherIDs: []string{"not-added"}}})
+	assert.ErrorIs(suite.T(), err, ErrStaleReview)
+
+	sub, _ := getVolumeVersion(suite.T().Context(), suite.seedVolumeID, 2)
+	assert.Equal(suite.T(), models.VersionStateSubmitted, sub.State)
+}
