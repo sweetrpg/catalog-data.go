@@ -101,7 +101,7 @@ func (s *FirstPublicationTestSuite) TestResubmitAfterACrashBetweenItsTwoWritesAd
 		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"))
 		// Crash after the new version was written, before the returned one was withdrawn.
 		doc := s.versionDocAt(typ, id, 1)
-		doc["_id"], doc["version"], doc["state"] = id+"-v2", int32(2), "submitted"
+		doc["_id"], doc["version"], doc["state"], doc["resubmitted_from"] = id+"-v2", int32(2), "submitted", int32(1)
 		_, err := database.Db.Collection(typ.versionCollection).InsertOne(ctx, doc)
 		require.NoError(s.T(), err)
 		assert.Equal(s.T(), int64(1), s.openCount(typ, "alice"))
@@ -227,7 +227,7 @@ func (s *FirstPublicationTestSuite) TestAWithdrawBeforeTheResubmitFinishesRemove
 		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"))
 		// The new version is written, then the submitter withdraws the returned one.
 		doc := s.versionDocAt(typ, id, 1)
-		doc["_id"], doc["version"], doc["state"] = id+"-v2", int32(2), "submitted"
+		doc["_id"], doc["version"], doc["state"], doc["resubmitted_from"] = id+"-v2", int32(2), "submitted", int32(1)
 		_, err := database.Db.Collection(typ.versionCollection).InsertOne(ctx, doc)
 		require.NoError(s.T(), err)
 		require.NoError(s.T(), WithdrawSubmission(ctx, typ.name, id, 1, "alice"))
@@ -334,5 +334,33 @@ func (s *FirstPublicationTestSuite) TestResubmitChangesAreLimitedToTheEntitysCon
 		_, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", bson.M{"notes": "revised"})
 		require.NoError(s.T(), err)
 		assert.Equal(s.T(), "revised", s.versionDocAt(typ, id, 2)["notes"])
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestAStaleRepeatNeverTouchesALaterResubmission() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"))
+		_, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", nil)
+		require.NoError(s.T(), err)
+		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 2, "alice"))
+		v3, err := ResubmitSubmission(ctx, typ.name, id, 2, "alice", nil)
+		require.NoError(s.T(), err)
+		require.Equal(s.T(), 3, v3)
+
+		again, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", nil)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), 2, again, "v1's own child")
+		assert.Equal(s.T(), "submitted", s.versionDocAt(typ, id, 3)["state"])
+		assert.Equal(s.T(), int64(1), s.openCount(typ, "alice"))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestResubmitChangesMustDecodeIntoTheFieldType() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		require.NoError(s.T(), PullBackSubmission(s.T().Context(), typ.name, id, 1, "alice"))
+		_, err := ResubmitSubmission(s.T().Context(), typ.name, id, 1, "alice", bson.M{"notes": 5})
+		assert.Error(s.T(), err)
+		assert.Equal(s.T(), int64(1), s.docCount(typ, id))
 	})
 }
