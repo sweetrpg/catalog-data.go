@@ -95,6 +95,13 @@ func AddStudio(c context.Context, studio *vo.StudioVO) (*string, error) {
 	return studioVersioning.addEntity(c, &version, studio.CreatedBy)
 }
 
+// AddPendingStudio creates a studio a submitter proposed; it stays unpublished until a reviewer
+// accepts it.
+func AddPendingStudio(c context.Context, studio *vo.StudioVO, submittedBy string) (*string, error) {
+	version := studioVersionFields(studio)
+	return studioVersioning.addPendingEntity(c, &version, submittedBy)
+}
+
 // GetStudio returns the flattened view of a studio.
 func GetStudio(c context.Context, id string) (*vo.StudioVO, error) {
 	meta, err := studioVersioning.getMeta(c, id)

@@ -107,6 +107,13 @@ func AddLicense(c context.Context, license *vo.LicenseVO) (*string, error) {
 	return licenseVersioning.addEntity(c, &version, license.CreatedBy)
 }
 
+// AddPendingLicense creates a license a submitter proposed; it stays unpublished until a reviewer
+// accepts it.
+func AddPendingLicense(c context.Context, license *vo.LicenseVO, submittedBy string) (*string, error) {
+	version := licenseVersionFields(license)
+	return licenseVersioning.addPendingEntity(c, &version, submittedBy)
+}
+
 // GetLicense returns the flattened view of a license.
 func GetLicense(c context.Context, id string) (*vo.LicenseVO, error) {
 	meta, err := licenseVersioning.getMeta(c, id)

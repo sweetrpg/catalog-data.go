@@ -97,6 +97,13 @@ func AddPublisher(c context.Context, publisher *vo.PublisherVO) (*string, error)
 	return publisherVersioning.addEntity(c, &version, publisher.CreatedBy)
 }
 
+// AddPendingPublisher creates a publisher a submitter proposed; it stays unpublished until a
+// reviewer accepts it.
+func AddPendingPublisher(c context.Context, publisher *vo.PublisherVO, submittedBy string) (*string, error) {
+	version := publisherVersionFields(publisher)
+	return publisherVersioning.addPendingEntity(c, &version, submittedBy)
+}
+
 // GetPublisher returns the flattened view of a publisher - matching the shape this function
 // returned before meta/version were split.
 func GetPublisher(c context.Context, id string) (*vo.PublisherVO, error) {
