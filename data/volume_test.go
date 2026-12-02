@@ -1,6 +1,8 @@
 package data
 
 import (
+	"context"
+	"errors"
 	"os"
 	"slices"
 	"sync"
@@ -552,7 +554,7 @@ func (suite *VolumeDataTestSuite) TestAcceptWithLinksBaseDiffersFromCurrentKeeps
 	_, err = suite.acceptLinks(v, nil, noCredits())
 	assert.NoError(suite.T(), err)
 
-	derived := suite.stored(v + 1)
+	derived := suite.stored(v + 2)
 	assert.Equal(suite.T(), "Live Title", derived.Title)
 	assert.Contains(suite.T(), derived.PublisherIds, "p-new")
 	assert.Equal(suite.T(), models.VersionStateArchived, suite.stored(live.Version).State)
@@ -666,4 +668,102 @@ func (suite *VolumeDataTestSuite) TestConcurrentAcceptsOfTwoSubmissionsPublishOn
 		}
 	}
 	assert.Equal(suite.T(), 1, live, "exactly one live version")
+
+	derived := 0
+	for _, n := range []int{a, b} {
+		if suite.stored(n).State == models.VersionStatePartiallyAccepted {
+			derived++
+		}
+	}
+	assert.Len(suite.T(), all, 1+2+derived, "no orphan derived version")
+}
+
+func (suite *VolumeDataTestSuite) TestPointerFailureOtherThanARaceLeavesDerivedVersion() {
+	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	orig := pointerMover
+	pointerMover = func(context.Context, string, int, int, string) error { return errors.New("timeout") }
+	_, err := suite.acceptLinks(v, nil, LinkReview{CurrentCredits: noCredits().CurrentCredits, Vetoes: LinkVetoes{AddedPublisherIDs: []string{"p-new"}}})
+	pointerMover = orig
+	assert.Error(suite.T(), err)
+	assert.NotErrorIs(suite.T(), err, ErrConcurrentAccept)
+	assert.Equal(suite.T(), v+1, *suite.stored(v).ResultingVersion)
+	assert.NotNil(suite.T(), suite.stored(v+1))
+
+	// The pointer never moved; accepting again resumes and finishes.
+	_, err = suite.acceptLinks(v, nil, noCredits())
+	assert.NoError(suite.T(), err)
+	meta, _ := getVolumeMeta(suite.T().Context(), suite.seedVolumeID)
+	assert.Equal(suite.T(), v+1, meta.CurrentVersion)
+	assert.Equal(suite.T(), models.VersionStateLive, suite.stored(v+1).State)
+	assert.Equal(suite.T(), models.VersionStateArchived, suite.stored(1).State)
+	assert.Len(suite.T(), suite.versionCount(), 3, "no second derived version")
+}
+
+func (suite *VolumeDataTestSuite) TestLostRaceRevertsSubmissionAndRemovesDerived() {
+	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	orig := pointerMover
+	pointerMover = func(context.Context, string, int, int, string) error { return ErrConcurrentAccept }
+	_, err := suite.acceptLinks(v, nil, LinkReview{CurrentCredits: noCredits().CurrentCredits, Vetoes: LinkVetoes{AddedPublisherIDs: []string{"p-new"}}})
+	pointerMover = orig
+	assert.ErrorIs(suite.T(), err, ErrConcurrentAccept)
+	assert.Equal(suite.T(), models.VersionStateSubmitted, suite.stored(v).State)
+	assert.Nil(suite.T(), suite.stored(v).ResultingVersion)
+	assert.Len(suite.T(), suite.versionCount(), 2)
+}
+
+func (suite *VolumeDataTestSuite) resumePromote(pointerMoved bool) {
+	ctx := suite.T().Context()
+	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	// Crash after the submission went live, with or without the pointer move.
+	assert.NoError(suite.T(), setVolumeVersionState(ctx, suite.seedVolumeID, v, bson.D{
+		{Key: "state", Value: string(models.VersionStateLive)}, {Key: "reviewed_by", Value: "editor-1"}}))
+	if pointerMoved {
+		assert.NoError(suite.T(), moveVolumePointer(ctx, suite.seedVolumeID, 1, v, "editor-1"))
+	}
+
+	_, err := suite.acceptLinks(v, nil, noCredits())
+	assert.NoError(suite.T(), err)
+	meta, _ := getVolumeMeta(ctx, suite.seedVolumeID)
+	assert.Equal(suite.T(), v, meta.CurrentVersion)
+	assert.Equal(suite.T(), models.VersionStateArchived, suite.stored(1).State)
+	assert.Equal(suite.T(), models.VersionStateLive, suite.stored(v).State)
+}
+
+func (suite *VolumeDataTestSuite) TestPromoteResumesAfterCrashBeforePointerMove() {
+	suite.resumePromote(false)
+}
+
+func (suite *VolumeDataTestSuite) TestPromoteResumesAfterCrashAfterPointerMove() {
+	suite.resumePromote(true)
+}
+
+func (suite *VolumeDataTestSuite) TestDerivedResumesAfterCrashAfterPointerMove() {
+	ctx := suite.T().Context()
+	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	orig := pointerMover
+	// Crash right after the pointer moved: the move is applied, then the process dies.
+	pointerMover = func(c context.Context, id string, from, to int, by string) error {
+		if err := moveVolumePointer(c, id, from, to, by); err != nil {
+			return err
+		}
+		return errors.New("connection lost")
+	}
+	_, err := suite.acceptLinks(v, nil, LinkReview{CurrentCredits: noCredits().CurrentCredits, Vetoes: LinkVetoes{AddedPublisherIDs: []string{"p-new"}}})
+	pointerMover = orig
+	assert.Error(suite.T(), err)
+	assert.NotEqual(suite.T(), models.VersionStateLive, suite.stored(v+1).State)
+
+	_, err = suite.acceptLinks(v, nil, noCredits())
+	assert.NoError(suite.T(), err)
+	meta, _ := getVolumeMeta(ctx, suite.seedVolumeID)
+	assert.Equal(suite.T(), v+1, meta.CurrentVersion)
+	assert.Equal(suite.T(), models.VersionStateLive, suite.stored(v+1).State)
+	assert.Equal(suite.T(), models.VersionStateArchived, suite.stored(1).State)
+	assert.Len(suite.T(), suite.versionCount(), 3)
+}
+
+func (suite *VolumeDataTestSuite) versionCount() []*vo.VolumeVersionVO {
+	all, err := ListVolumeVersions(suite.T().Context(), suite.seedVolumeID, VersionReader{Reviewer: true})
+	assert.NoError(suite.T(), err)
+	return all
 }

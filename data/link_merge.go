@@ -213,6 +213,9 @@ func firstPublicationLinks(submitted *models.VolumeVersion, v LinkVetoes) (linkL
 	return mergeLinks(linkLists{}, s, linkLists{}, v), nil
 }
 
+// pointerMover is replaced in tests to fail the move.
+var pointerMover = moveVolumePointer
+
 // moveVolumePointer moves a volume's current-version pointer from one version to another and
 // refuses with ErrConcurrentAccept if another accept moved it first. It is the commit point of an
 // accept.
