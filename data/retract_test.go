@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -51,8 +52,8 @@ func TestRetractHidesOtherUsersVersions(t *testing.T) {
 					err := tc.retract(t.Context(), recordID, n, caller)
 					require.ErrorIs(t, err, ErrVersionNotFound, "version %d caller %q", n, caller)
 					// Only the requested version number may differ from the missing case.
-					assert.Equal(t, strings.Replace(absent.Error(), "99", "N", 1),
-						strings.Replace(err.Error(), "version "+string(rune('0'+n)), "version N", 1))
+					assert.Equal(t, strings.Replace(absent.Error(), fmt.Sprintf("version %d", missing), "version N", 1),
+						strings.Replace(err.Error(), fmt.Sprintf("version %d", n), "version N", 1))
 				}
 			}
 
