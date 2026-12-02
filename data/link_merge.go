@@ -213,7 +213,7 @@ func firstPublicationLinks(submitted *models.VolumeVersion, v LinkVetoes) (linkL
 	return mergeLinks(linkLists{}, s, linkLists{}, v), nil
 }
 
-// pointerMover is replaced in tests to fail the move.
+// pointerMover is replaced in tests to fail the move; such tests must not use t.Parallel().
 var pointerMover = moveVolumePointer
 
 // moveVolumePointer moves a volume's current-version pointer from one version to another and

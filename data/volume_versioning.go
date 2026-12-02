@@ -330,6 +330,8 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		if result, handled, err := resumeVolumeAccept(c, id, submitted, meta, reviewedBy); handled {
 			return result, nil, err
 		}
+	}
+	if submitted.State != models.VersionStateSubmitted {
 		return nil, nil, fmt.Errorf("volume %s: version %d is not submitted (state: %s)", id, version, submitted.State)
 	}
 
@@ -462,12 +464,8 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 	// The unique (record_id, version) index refuses a number another accept took; the conditional
 	// pointer move refuses a derivation from a version that is no longer current. Either way
 	// nothing is published and a loser puts back what it wrote.
-	if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, derived); err != nil {
-		if mongo.IsDuplicateKeyError(err) {
-			return nil, nil, ErrConcurrentAccept
-		}
-		return nil, nil, err
-	}
+	// The submission is flipped before the derived version exists, so a crash between the two
+	// leaves no orphan: resume sees no derived version and puts the submission back.
 	if err := setVolumeVersionState(c, id, version, bson.D{
 		{Key: "state", Value: string(models.VersionStatePartiallyAccepted)},
 		{Key: "reviewed_by", Value: reviewedBy},
@@ -475,6 +473,13 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		{Key: "review_note", Value: reviewNote},
 		{Key: "resulting_version", Value: nextVersion},
 	}); err != nil {
+		return nil, nil, err
+	}
+	if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, derived); err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			revertVolumeAccept(c, id, version, models.VersionStatePartiallyAccepted)
+			return nil, nil, ErrConcurrentAccept
+		}
 		return nil, nil, err
 	}
 	if err := pointerMover(c, id, meta.CurrentVersion, nextVersion, reviewedBy); err != nil {
