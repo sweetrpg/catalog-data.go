@@ -98,8 +98,9 @@ func (s *FirstPublicationTestSuite) TestAnotherUsersOpenVersionsDontCount() {
 	for _, typ := range firstPublicationTypes() {
 		s.Run(typ.name, func() {
 			s.pending(typ)
-			_, err := typ.addPending(s.T().Context(), "bob")
+			bobs, err := typ.addPending(s.T().Context(), "bob")
 			require.NoError(s.T(), err)
+			s.track(typ, *bobs)
 			assert.Equal(s.T(), int64(1), s.openCount(typ, "alice"))
 			assert.Equal(s.T(), int64(1), s.openCount(typ, "bob"))
 		})

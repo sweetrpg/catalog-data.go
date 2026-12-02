@@ -371,6 +371,7 @@ func volumeVersionModelToVO(c context.Context, version *models.VolumeVersion) *v
 		ReviewedAt:           version.ReviewedAt,
 		ReviewNote:           version.ReviewNote,
 		ResultingVersion:     version.ResultingVersion,
+		SubmissionID:         version.SubmissionID,
 	}
 }
 
