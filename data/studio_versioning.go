@@ -65,7 +65,7 @@ func studioVersionToVO(version *models.StudioVersion) *vo.StudioVersionVO {
 			State: vo.VersionState(version.State), BaseVersion: version.BaseVersion,
 			SubmittedBy: version.SubmittedBy, SubmittedAt: version.SubmittedAt,
 			ReviewedBy: version.ReviewedBy, ReviewedAt: version.ReviewedAt,
-			ReviewNote: version.ReviewNote, ResultingVersion: version.ResultingVersion,
+			ReviewNote: version.ReviewNote, ResultingVersion: version.ResultingVersion, SubmissionID: version.SubmissionID,
 		},
 	}
 }

@@ -498,15 +498,10 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 	return volumeVersionModelToVO(c, &derived), conflicts, nil
 }
 
-// CountSubmittedVolumeVersionsBySubmitter counts a submitter's currently-pending (state:
-// submitted) volume versions - the version-model replacement for
-// proposedchanges.CountPendingBySubmitter, used by submissioncap's cap check.
+// CountSubmittedVolumeVersionsBySubmitter counts the volume slots a submitter holds; see
+// CountOpenSubmissions.
 func CountSubmittedVolumeVersionsBySubmitter(c context.Context, submittedBy string) (int64, error) {
-	filter := bson.D{
-		{Key: "submitted_by", Value: submittedBy},
-		{Key: "state", Value: string(models.VersionStateSubmitted)},
-	}
-	return database.Db.Collection(volumeVersionCollection).CountDocuments(c, filter)
+	return countOpenSubmissions(c, volumeVersionCollection, submittedBy)
 }
 
 // PendingStagedAssetIds is the set of staged cover/sample asset ids currently referenced by a

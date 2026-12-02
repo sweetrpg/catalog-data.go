@@ -125,6 +125,10 @@ func createVolumeVersion(c context.Context, id string, volume *vo.VolumeVO, stat
 	newVersion.BaseVersion = &baseVersion
 	newVersion.SubmittedBy = submittedBy
 	newVersion.SubmittedAt = submittedAt
+	newVersion.SubmissionID = ""
+	if state == models.VersionStateSubmitted {
+		newVersion.SubmissionID = newSubmissionID()
+	}
 	newVersion.StagedCoverAssetId = stagedCoverAssetId
 	newVersion.StagedSampleAssetIds = stagedSampleAssetIds
 
@@ -367,6 +371,7 @@ func volumeVersionModelToVO(c context.Context, version *models.VolumeVersion) *v
 		ReviewedAt:           version.ReviewedAt,
 		ReviewNote:           version.ReviewNote,
 		ResultingVersion:     version.ResultingVersion,
+		SubmissionID:         version.SubmissionID,
 	}
 }
 

@@ -391,6 +391,10 @@ func (cfg entityVersioningConfig[T]) createVersionWithSubmission(c context.Conte
 	lc.BaseVersion = &baseVersion
 	lc.SubmittedBy = submittedBy
 	lc.SubmittedAt = submittedAt
+	lc.SubmissionID = ""
+	if state == models.VersionStateSubmitted {
+		lc.SubmissionID = newSubmissionID()
+	}
 
 	if _, err := database.Insert[T](cfg.versionCollection, *entity); err != nil {
 		return nil, err
@@ -682,13 +686,9 @@ func (cfg entityVersioningConfig[T]) restore(c context.Context, id string, resto
 	return err
 }
 
-// countSubmittedBySubmitter counts a submitter's currently-pending (state: submitted) versions.
+// countSubmittedBySubmitter counts the slots a submitter holds; see CountOpenSubmissions.
 func (cfg entityVersioningConfig[T]) countSubmittedBySubmitter(c context.Context, submittedBy string) (int64, error) {
-	filter := bson.D{
-		{Key: "submitted_by", Value: submittedBy},
-		{Key: "state", Value: string(models.VersionStateSubmitted)},
-	}
-	return database.Db.Collection(cfg.versionCollection).CountDocuments(c, filter)
+	return countOpenSubmissions(c, cfg.versionCollection, submittedBy)
 }
 
 // migrationConfig wires the generic one-time backfill below (shared across publisher, studio,
