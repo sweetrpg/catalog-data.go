@@ -117,7 +117,7 @@ func (s *FirstPublicationTestSuite) TestSubmittingFromADraftTakesItsSlotAndCount
 			u := s.draftUser("alice")
 			d, err := s.reserve(typ, u, NewRecord, "", 0)
 			require.NoError(s.T(), err)
-			ctx, err := ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+			ctx, _, err := ContextForDraft(s.T().Context(), typ.name, u, d.ID)
 			require.NoError(s.T(), err)
 			id, err := typ.addPending(ctx, u)
 			require.NoError(s.T(), err)
@@ -202,11 +202,11 @@ func (s *FirstPublicationTestSuite) TestContextForDraftRefusesWhatWouldShareAnOp
 		slot := s.versionDocAt(typ, id, 1)["submission_id"].(string)
 		revising, err := s.reserve(typ, u, id, slot, 1)
 		require.NoError(s.T(), err)
-		_, err = ContextForDraft(s.T().Context(), typ.name, u, revising.ID)
+		_, _, err = ContextForDraft(s.T().Context(), typ.name, u, revising.ID)
 		assert.ErrorIs(s.T(), err, ErrDraftInvalid, "a revision draft doesn't start a new submission")
-		_, err = ContextForDraft(s.T().Context(), "other", u, revising.ID)
+		_, _, err = ContextForDraft(s.T().Context(), "other", u, revising.ID)
 		assert.ErrorIs(s.T(), err, ErrDraftInvalid)
-		_, err = ContextForDraft(s.T().Context(), typ.name, "bob", revising.ID)
+		_, _, err = ContextForDraft(s.T().Context(), typ.name, "bob", revising.ID)
 		assert.ErrorIs(s.T(), err, ErrDraftInvalid)
 	})
 }
@@ -217,7 +217,7 @@ func (s *FirstPublicationTestSuite) TestAReservationLeftBehindBySubmittingStopsH
 			u := s.draftUser("alice")
 			d, err := s.reserve(typ, u, NewRecord, "", 0)
 			require.NoError(s.T(), err)
-			ctx, err := ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+			ctx, _, err := ContextForDraft(s.T().Context(), typ.name, u, d.ID)
 			require.NoError(s.T(), err)
 			id, err := typ.addPending(ctx, u)
 			require.NoError(s.T(), err)
@@ -303,7 +303,7 @@ func (s *FirstPublicationTestSuite) TestParallelSubmitsFromOneDraftMakeOneSubmis
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					ctx, err := ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+					ctx, _, err := ContextForDraft(s.T().Context(), typ.name, u, d.ID)
 					if err != nil {
 						assert.ErrorIs(s.T(), err, ErrDraftInvalid)
 						return
@@ -327,17 +327,45 @@ func (s *FirstPublicationTestSuite) TestParallelSubmitsFromOneDraftMakeOneSubmis
 func (s *FirstPublicationTestSuite) TestAFailedSubmitCanBeRetriedAfterUnclaiming() {
 	for _, typ := range firstPublicationTypes() {
 		s.Run(typ.name, func() {
+			ctx := s.T().Context()
 			u := s.draftUser("draft-unclaim")
 			d, err := s.reserve(typ, u, NewRecord, "", 0)
 			require.NoError(s.T(), err)
-			_, err = ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+			_, token, err := ContextForDraft(ctx, typ.name, u, d.ID)
 			require.NoError(s.T(), err)
-			_, err = ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+			_, _, err = ContextForDraft(ctx, typ.name, u, d.ID)
 			assert.ErrorIs(s.T(), err, ErrDraftInvalid, "claimed")
-			require.NoError(s.T(), UnclaimDraft(s.T().Context(), d.ID, u))
-			_, err = ContextForDraft(s.T().Context(), typ.name, u, d.ID)
+
+			require.NoError(s.T(), UnclaimDraft(ctx, d.ID, u, "a-losers-token"))
+			_, _, err = ContextForDraft(ctx, typ.name, u, d.ID)
+			assert.ErrorIs(s.T(), err, ErrDraftInvalid, "a wrong token leaves the winner's claim")
+
+			require.NoError(s.T(), UnclaimDraft(ctx, d.ID, u, token))
+			_, _, err = ContextForDraft(ctx, typ.name, u, d.ID)
 			assert.NoError(s.T(), err)
 			assert.Equal(s.T(), int64(1), s.slots(typ, u), "a claimed draft still counts")
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestAClaimPastTheLeaseCanBeTakenAgain() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			ctx := s.T().Context()
+			u := s.draftUser("draft-lease")
+			d, err := s.reserve(typ, u, NewRecord, "", 0)
+			require.NoError(s.T(), err)
+			_, first, err := ContextForDraft(ctx, typ.name, u, d.ID)
+			require.NoError(s.T(), err)
+			_, _, err = ContextForDraft(ctx, typ.name, u, d.ID)
+			assert.ErrorIs(s.T(), err, ErrDraftInvalid, "a fresh claim is refused")
+
+			_, err = database.Db.Collection(draftReservationCollection).UpdateOne(ctx, bson.M{"_id": d.ID},
+				bson.M{"$set": bson.M{"claimed_at": time.Now().Add(-2 * draftClaimLease)}})
+			require.NoError(s.T(), err)
+			_, second, err := ContextForDraft(ctx, typ.name, u, d.ID)
+			require.NoError(s.T(), err, "a stale claim is retaken")
+			assert.NotEqual(s.T(), first, second)
 		})
 	}
 }

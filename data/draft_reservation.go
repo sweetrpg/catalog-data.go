@@ -41,8 +41,13 @@ type DraftReservation struct {
 	ExpiresAt time.Time `bson:"expires_at"`
 	CreatedAt time.Time `bson:"created_at"`
 	// ClaimedAt is set while a submission is being made from the draft; see ContextForDraft.
-	ClaimedAt *time.Time `bson:"claimed_at,omitempty"`
+	ClaimedAt  *time.Time `bson:"claimed_at,omitempty"`
+	ClaimToken string     `bson:"claim_token,omitempty"`
 }
+
+// draftClaimLease is how long a claim from ContextForDraft holds the draft. A submit that dies
+// leaves its claim; after the lease another can take it.
+const draftClaimLease = 2 * time.Minute
 
 // DraftRequest is a request to reserve a draft slot.
 type DraftRequest struct {
@@ -140,42 +145,49 @@ func WithinSlotLimit(c context.Context, entityType, userID string, limit int, su
 // reservation must be the user's, live, of this type, and not already the slot of an open
 // submission: a revision of a returned submission resubmits it, it doesn't start a new one.
 //
-// It is single-use: one conditional write marks the reservation claimed, so of several parallel
-// submits (a double click) only one gets a context; the rest get ErrDraftInvalid. If the submit
-// fails, call UnclaimDraft so the draft can be submitted again; otherwise the claim lapses with
-// the reservation's expiry. A retry after a crash between the submission and ReleaseDraft gets
-// ErrDraftInvalid, so the caller finds the existing submission by its slot ID (the reservation's
-// SlotID) instead of retrying.
-func ContextForDraft(c context.Context, entityType, userID, reservationID string) (context.Context, error) {
+// It is single-use: one conditional write marks the reservation claimed with a token, so of
+// several parallel submits (a double click) only one gets a context; the rest get ErrDraftInvalid.
+// The claim holds for draftClaimLease. If the submit fails, call UnclaimDraft with the returned
+// token so the draft can be submitted again at once; a claim that is never cleared (a crash) can be
+// taken again after the lease. A retry after a crash between the submission and ReleaseDraft
+// within the lease gets ErrDraftInvalid, so the caller finds the existing submission by its slot
+// ID (the reservation's SlotID) instead of retrying.
+func ContextForDraft(c context.Context, entityType, userID, reservationID string) (context.Context, string, error) {
+	token := primitive.NewObjectID().Hex()
+	now := time.Now()
 	var d DraftReservation
 	err := database.Db.Collection(draftReservationCollection).FindOneAndUpdate(c, bson.D{
 		{Key: "_id", Value: reservationID}, {Key: "user_id", Value: userID}, {Key: "type", Value: entityType},
-		{Key: "expires_at", Value: bson.D{{Key: "$gt", Value: time.Now()}}},
-		{Key: "claimed_at", Value: bson.D{{Key: "$exists", Value: false}}},
-	}, bson.D{{Key: "$set", Value: bson.D{{Key: "claimed_at", Value: time.Now()}}}},
+		{Key: "expires_at", Value: bson.D{{Key: "$gt", Value: now}}},
+		{Key: "$or", Value: bson.A{
+			bson.D{{Key: "claimed_at", Value: bson.D{{Key: "$exists", Value: false}}}},
+			bson.D{{Key: "claimed_at", Value: bson.D{{Key: "$lt", Value: now.Add(-draftClaimLease)}}}},
+		}},
+	}, bson.D{{Key: "$set", Value: bson.D{{Key: "claimed_at", Value: now}, {Key: "claim_token", Value: token}}}},
 		options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&d)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return nil, ErrDraftInvalid
+		return nil, "", ErrDraftInvalid
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	open, err := userHasOpenSlot(c, entityType, userID, d.SlotID)
 	if err != nil || open {
-		_ = UnclaimDraft(context.WithoutCancel(c), reservationID, userID)
+		_ = UnclaimDraft(context.WithoutCancel(c), reservationID, userID, token)
 		if err == nil {
 			err = ErrDraftInvalid
 		}
-		return nil, err
+		return nil, "", err
 	}
-	return context.WithValue(c, slotIDKey{}, d.SlotID), nil
+	return context.WithValue(c, slotIDKey{}, d.SlotID), token, nil
 }
 
-// UnclaimDraft clears the claim ContextForDraft made, after a submit that failed.
-func UnclaimDraft(c context.Context, reservationID, userID string) error {
+// UnclaimDraft clears the claim ContextForDraft made, after a submit that failed. It clears only
+// the claim holding token, so a caller that lost the claim can't reopen the winner's.
+func UnclaimDraft(c context.Context, reservationID, userID, token string) error {
 	_, err := database.Db.Collection(draftReservationCollection).UpdateOne(c,
-		bson.D{{Key: "_id", Value: reservationID}, {Key: "user_id", Value: userID}},
-		bson.D{{Key: "$unset", Value: bson.D{{Key: "claimed_at", Value: ""}}}})
+		bson.D{{Key: "_id", Value: reservationID}, {Key: "user_id", Value: userID}, {Key: "claim_token", Value: token}},
+		bson.D{{Key: "$unset", Value: bson.D{{Key: "claimed_at", Value: ""}, {Key: "claim_token", Value: ""}}}})
 	return err
 }
 
