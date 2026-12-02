@@ -200,20 +200,71 @@ func ResubmitSubmission(c context.Context, entityType, recordID string, version 
 		if old["state"] != string(models.VersionStateReturned) {
 			return 0, fmt.Errorf("%s version %d: %w", recordID, version, ErrWrongState)
 		}
-		if v, err = reserveResubmitVersion(c, coll, ref, old); err != nil {
-			return 0, err
-		}
-		// The child's _id comes from its parent, so callers that reserved the same number
-		// can't both insert it, with or without a unique index on (record_id, version).
-		if err := insertResubmission(c, coll, old, sid, v, changes); err != nil && !mongo.IsDuplicateKeyError(err) {
+		if v, err = reserveAndInsert(c, coll, ref, old, sid, changes); err != nil {
 			return 0, err
 		}
 	}
 	return v, settleResubmit(c, coll, ref, submitter, v)
 }
 
+// reserveAndInsert reserves a number for the resubmission and writes the version at it. The
+// child's _id comes from its parent, so callers that reserved the same number can't both insert
+// it, with or without a unique index on (record_id, version). A reservation whose number another
+// version has since taken is dropped and a new one made, so the resubmission is never recorded as
+// a version it isn't.
+func reserveAndInsert(c context.Context, coll *mongo.Collection, ref VersionRef, old bson.M, sid string, changes bson.M) (int, error) {
+	childID := fmt.Sprint(old["_id"]) + "-r"
+	for range 3 {
+		v, err := reserveResubmitVersion(c, coll, ref, old)
+		if err != nil {
+			return 0, err
+		}
+		taken, err := versionTaken(c, coll, ref.RecordID, v, childID)
+		if err != nil {
+			return 0, err
+		}
+		if !taken {
+			err = insertResubmission(c, coll, old, sid, v, changes)
+			if err == nil {
+				return v, nil
+			}
+			if !mongo.IsDuplicateKeyError(err) {
+				return 0, err
+			}
+			// Either our child is already there or another version holds the number.
+			if taken, err = versionTaken(c, coll, ref.RecordID, v, childID); err != nil {
+				return 0, err
+			}
+			if !taken {
+				return v, nil
+			}
+		}
+		if taken {
+			if err := dropReservation(c, coll, ref, v); err != nil {
+				return 0, err
+			}
+			delete(old, "resubmitted_to")
+		}
+	}
+	return 0, ErrConcurrentAccept
+}
+
+// versionTaken reports whether a version other than childID exists at number v.
+func versionTaken(c context.Context, coll *mongo.Collection, recordID string, v int, childID string) (bool, error) {
+	n, err := coll.CountDocuments(c, bson.D{{Key: "record_id", Value: recordID}, {Key: "version", Value: v},
+		{Key: "_id", Value: bson.D{{Key: "$ne", Value: childID}}}})
+	return n > 0, err
+}
+
+func dropReservation(c context.Context, coll *mongo.Collection, ref VersionRef, v int) error {
+	_, err := coll.UpdateOne(c, append(ref.filter(), bson.E{Key: "resubmitted_to", Value: v}),
+		bson.D{{Key: "$unset", Value: bson.D{{Key: "resubmitted_to", Value: ""}}}})
+	return err
+}
+
 // reserveResubmitVersion fixes the number a returned version's resubmission gets, with one
-// conditional write on the returned version, so concurrent and repeated calls agree on it.
+// conditional write on the returned version, so concurrent and repeated calls agree on it. A fresh
+// number is above every version and every other reservation on the record.
 func reserveResubmitVersion(c context.Context, coll *mongo.Collection, ref VersionRef, old bson.M) (int, error) {
 	switch n := old["resubmitted_to"].(type) {
 	case int32:
@@ -225,6 +276,15 @@ func reserveResubmitVersion(c context.Context, coll *mongo.Collection, ref Versi
 	if err != nil {
 		return 0, err
 	}
+	var top struct {
+		To int `bson:"resubmitted_to"`
+	}
+	err = coll.FindOne(c, bson.D{{Key: "record_id", Value: ref.RecordID}, {Key: "resubmitted_to", Value: bson.D{{Key: "$exists", Value: true}}}},
+		options.FindOne().SetSort(bson.D{{Key: "resubmitted_to", Value: -1}})).Decode(&top)
+	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, err
+	}
+	next = max(next, top.To+1)
 	res, err := coll.UpdateOne(c, append(ref.filter(),
 		bson.E{Key: "state", Value: string(models.VersionStateReturned)},
 		bson.E{Key: "resubmitted_to", Value: bson.D{{Key: "$exists", Value: false}}}),

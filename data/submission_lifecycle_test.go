@@ -364,3 +364,55 @@ func (s *FirstPublicationTestSuite) TestResubmitChangesMustDecodeIntoTheFieldTyp
 		assert.Equal(s.T(), int64(1), s.docCount(typ, id))
 	})
 }
+
+// reserveOn simulates a resubmit that reserved number n on version 1 and died before inserting.
+func (s *FirstPublicationTestSuite) reserveOn(typ firstPublicationType, id string, n int) {
+	s.setVersionFields(typ, id, bson.M{"resubmitted_to": n})
+}
+
+func (s *FirstPublicationTestSuite) TestAReservationWithNoChildIsReusedByTheRetry() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"))
+		s.reserveOn(typ, id, 2)
+		v, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", nil)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), 2, v)
+		assert.Equal(s.T(), "submitted", s.versionDocAt(typ, id, 2)["state"])
+		assert.EqualValues(s.T(), 2, s.versionDocAt(typ, id, 1)["resulting_version"])
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestAReservationWhoseNumberWasTakenGetsANewNumber() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"))
+		s.reserveOn(typ, id, 2)
+		other := s.versionDocAt(typ, id, 1)
+		other["_id"], other["version"], other["state"] = id+"-other", int32(2), "withdrawn"
+		delete(other, "resubmitted_to")
+		_, err := database.Db.Collection(typ.versionCollection).InsertOne(ctx, other)
+		require.NoError(s.T(), err)
+
+		v, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", nil)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), 3, v)
+		assert.Equal(s.T(), id+"-other", s.versionDocAt(typ, id, 2)["_id"], "the other version is untouched")
+		assert.Equal(s.T(), "submitted", s.versionDocAt(typ, id, 3)["state"])
+		assert.EqualValues(s.T(), 3, s.versionDocAt(typ, id, 1)["resulting_version"])
+		assert.Equal(s.T(), int64(3), s.docCount(typ, id))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestAWithdrawAfterAReservationLeavesNothingToResubmit() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"))
+		s.reserveOn(typ, id, 2)
+		require.NoError(s.T(), WithdrawSubmission(ctx, typ.name, id, 1, "alice"))
+		_, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", nil)
+		assert.ErrorIs(s.T(), err, ErrWrongState)
+		assert.Equal(s.T(), int64(1), s.docCount(typ, id))
+		assert.Equal(s.T(), int64(0), s.openCount(typ, "alice"))
+	})
+}
