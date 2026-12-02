@@ -290,6 +290,20 @@ func intersectFields(fields, selected []string) []string {
 // version that goes live carries live ids rather than the version's own (still-unpromoted)
 // coverAssetId/sampleAssetIds.
 func AcceptVolumeVersion(c context.Context, id string, version int, selectedFields []string, reviewedBy string, reviewNote *string, liveCoverAssetId *string, liveSampleAssetIds []string) (*vo.VolumeVersionVO, []string, error) {
+	return acceptVolumeVersion(c, id, version, selectedFields, reviewedBy, reviewNote, liveCoverAssetId, liveSampleAssetIds, nil)
+}
+
+// AcceptVolumeVersionWithLinks is AcceptVolumeVersion for a submission that edits the volume's
+// publisher, studio, license, and credit links. Those four lists merge against the submission's
+// stored base instead of being compared as whole fields: its additions and removals apply to the
+// current version, minus the reviewer's vetoes, and live changes it didn't touch stay. A vetoed
+// submission publishes a derived version and is kept as partially_accepted. The derived version's
+// PendingCredits hold the merged credit list for the caller to apply.
+func AcceptVolumeVersionWithLinks(c context.Context, id string, version int, selectedFields []string, reviewedBy string, reviewNote *string, liveCoverAssetId *string, liveSampleAssetIds []string, links LinkReview) (*vo.VolumeVersionVO, []string, error) {
+	return acceptVolumeVersion(c, id, version, selectedFields, reviewedBy, reviewNote, liveCoverAssetId, liveSampleAssetIds, &links)
+}
+
+func acceptVolumeVersion(c context.Context, id string, version int, selectedFields []string, reviewedBy string, reviewNote *string, liveCoverAssetId *string, liveSampleAssetIds []string, links *LinkReview) (*vo.VolumeVersionVO, []string, error) {
 	release, err := claimForReview(c, volumeVersionCollection, id, version, reviewedBy)
 	if err != nil {
 		return nil, nil, err
@@ -303,18 +317,22 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		return nil, nil, fmt.Errorf("volume %s: version %d not found", id, version)
 	}
 	if submitted.BaseVersion == nil {
-		return acceptFirstVolumePublication(c, id, version, submitted, selectedFields, reviewedBy, reviewNote, liveCoverAssetId, liveSampleAssetIds)
+		return acceptFirstVolumePublication(c, id, version, submitted, selectedFields, reviewedBy, reviewNote, liveCoverAssetId, liveSampleAssetIds, links)
 	}
-	if submitted.State != models.VersionStateSubmitted {
-		return nil, nil, fmt.Errorf("volume %s: version %d is not submitted (state: %s)", id, version, submitted.State)
-	}
-
 	meta, err := getVolumeMeta(c, id)
 	if err != nil {
 		return nil, nil, err
 	}
 	if meta == nil {
 		return nil, nil, fmt.Errorf("volume %s: meta record not found", id)
+	}
+	if submitted.State != models.VersionStateSubmitted {
+		if result, handled, err := resumeVolumeAccept(c, id, submitted, meta, reviewedBy); handled {
+			return result, nil, err
+		}
+	}
+	if submitted.State != models.VersionStateSubmitted {
+		return nil, nil, fmt.Errorf("volume %s: version %d is not submitted (state: %s)", id, version, submitted.State)
 	}
 
 	current, err := getVolumeVersion(c, id, meta.CurrentVersion)
@@ -327,28 +345,22 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 
 	now := time.Now()
 
-	if selectedFields == nil && *submitted.BaseVersion == meta.CurrentVersion {
+	if selectedFields == nil && *submitted.BaseVersion == meta.CurrentVersion && (links == nil || links.Vetoes.empty()) {
 		filtered, err := filterDeletedSystems(c, submitted)
 		if err != nil {
-			return nil, nil, err
-		}
-		if err := archiveVolumeVersion(c, id, meta.CurrentVersion); err != nil {
 			return nil, nil, err
 		}
 		submitted.State = models.VersionStateLive
 		submitted.ReviewedBy = &reviewedBy
 		submitted.ReviewedAt = &now
 		submitted.ReviewNote = reviewNote
+		// Staged ids stay until the pointer has moved, so a submission that loses the race can go back.
 		update := bson.D{
 			{Key: "state", Value: string(models.VersionStateLive)},
 			{Key: "reviewed_by", Value: reviewedBy},
 			{Key: "reviewed_at", Value: now},
 			{Key: "review_note", Value: reviewNote},
-			{Key: "staged_cover_asset_id", Value: nil},
-			{Key: "staged_sample_asset_ids", Value: nil},
 		}
-		submitted.StagedCoverAssetId = nil
-		submitted.StagedSampleAssetIds = nil
 		if filtered {
 			update = append(update,
 				bson.E{Key: "system_ids", Value: submitted.SystemIds},
@@ -365,9 +377,17 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		if err := setVolumeVersionState(c, id, version, update); err != nil {
 			return nil, nil, err
 		}
-		if err := setVolumeMetaCurrentVersion(c, id, version, reviewedBy); err != nil {
+		if err := pointerMover(c, id, meta.CurrentVersion, version, reviewedBy); err != nil {
+			if isConcurrentAccept(err) {
+				revertVolumeAccept(c, id, version, models.VersionStateLive)
+			}
 			return nil, nil, err
 		}
+		if err := finishPromotion(c, id, version, *submitted.BaseVersion); err != nil {
+			return nil, nil, err
+		}
+		submitted.StagedCoverAssetId = nil
+		submitted.StagedSampleAssetIds = nil
 		return volumeVersionModelToVO(c, submitted), nil, nil
 	}
 
@@ -397,6 +417,12 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 	derived := *current
 	var conflicts []string
 	var accepted []string
+	if links != nil {
+		target, err = mergeVolumeLinks(&derived, &proposed, baseVersion, current, target, selectedFields, *links)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	for _, field := range target {
 		if !sameFieldValue(volumeVersionFieldValue(current, field), volumeVersionFieldValue(baseVersion, field)) {
 			conflicts = append(conflicts, field)
@@ -418,7 +444,7 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 	derived.ID = primitive.NewObjectID().Hex()
 	derived.RecordID = id
 	derived.Version = nextVersion
-	derived.State = models.VersionStateLive
+	derived.State = models.VersionStateArchived // live only after the pointer moves
 	derived.BaseVersion = &meta.CurrentVersion
 	derived.SubmittedBy = submitted.SubmittedBy
 	derived.SubmittedAt = now
@@ -435,15 +461,11 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		derived.SampleAssetIds = liveSampleAssetIds
 	}
 
-	if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, derived); err != nil {
-		return nil, nil, err
-	}
-	if err := archiveVolumeVersion(c, id, meta.CurrentVersion); err != nil {
-		return nil, nil, err
-	}
-	if err := setVolumeMetaCurrentVersion(c, id, nextVersion, reviewedBy); err != nil {
-		return nil, nil, err
-	}
+	// The unique (record_id, version) index refuses a number another accept took; the conditional
+	// pointer move refuses a derivation from a version that is no longer current. Either way
+	// nothing is published and a loser puts back what it wrote.
+	// The submission is flipped before the derived version exists, so a crash between the two
+	// leaves no orphan: resume sees no derived version and puts the submission back.
 	if err := setVolumeVersionState(c, id, version, bson.D{
 		{Key: "state", Value: string(models.VersionStatePartiallyAccepted)},
 		{Key: "reviewed_by", Value: reviewedBy},
@@ -451,6 +473,23 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		{Key: "review_note", Value: reviewNote},
 		{Key: "resulting_version", Value: nextVersion},
 	}); err != nil {
+		return nil, nil, err
+	}
+	if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, derived); err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			revertVolumeAccept(c, id, version, models.VersionStatePartiallyAccepted)
+			return nil, nil, ErrConcurrentAccept
+		}
+		return nil, nil, err
+	}
+	if err := pointerMover(c, id, meta.CurrentVersion, nextVersion, reviewedBy); err != nil {
+		if isConcurrentAccept(err) {
+			dropLostDerivedVolumeVersion(c, derived.ID)
+			revertVolumeAccept(c, id, version, models.VersionStatePartiallyAccepted)
+		}
+		return nil, nil, err
+	}
+	if err := finishDerived(c, id, &derived); err != nil {
 		return nil, nil, err
 	}
 
