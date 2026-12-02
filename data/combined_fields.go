@@ -113,6 +113,7 @@ func newFieldSet(v versionFields, propsByItem bool) fieldSet {
 			out[field] = valueSlot(val)
 		}
 	}
+	pairSystems(out, v)
 	credits := newSlotList(slotItem)
 	for _, c := range v.credits {
 		credits.add(creditKey(c), c)
@@ -207,4 +208,22 @@ func volumeVersionFields(v *models.VolumeVersion, credits []models.Credit) versi
 		get:     func(f string) any { return volumeVersionFieldValue(v, f) },
 		credits: credits,
 	}
+}
+
+// SystemSelection is a volume's systems with their display names. The two are chosen together: a
+// reviewer can't take one submission's systems with another's names.
+type SystemSelection struct {
+	IDs    []string
+	Titles map[string]string
+}
+
+// pairSystems replaces the system_ids and system_titles slots with one value slot holding both.
+func pairSystems(out fieldSet, v versionFields) {
+	if out["system_ids"] == nil || out["system_titles"] == nil {
+		return
+	}
+	ids, _ := v.get("system_ids").([]string)
+	titles, _ := v.get("system_titles").(map[string]string)
+	out["system_ids"] = valueSlot(SystemSelection{IDs: ids, Titles: titles})
+	delete(out, "system_titles")
 }

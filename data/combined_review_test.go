@@ -1,7 +1,9 @@
 package data
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,24 +44,17 @@ var reviewTypes = []struct {
 type edit struct {
 	id         string
 	base, want reviewContent
-	baseVer    int
 }
 
-func buildInput(read func(reviewContent) versionFields, current reviewContent, curVer int, edits ...edit) CombinedInput {
-	var all []versionFields
-	for _, c := range []reviewContent{current} {
-		all = append(all, read(c))
+func buildInput(read func(reviewContent) versionFields, current reviewContent, edits ...edit) CombinedInput {
+	var subs []SubmissionVersions
+	t0 := time.Now()
+	for i, e := range edits {
+		subs = append(subs, SubmissionVersions{ID: e.id, SubmittedAt: t0.Add(time.Duration(i) * time.Second), Base: read(e.base), Content: read(e.want)})
 	}
-	var props [][]modelcore.Property
-	props = append(props, current.props)
-	for _, e := range edits {
-		props = append(props, e.base.props, e.want.props)
-	}
-	byItem := propertiesByItem(props...)
-	in := CombinedInput{CurrentVersion: curVer, Current: newFieldSet(read(current), byItem)}
-	for _, e := range edits {
-		in.Submissions = append(in.Submissions, CombinedSubmission{ID: e.id, BaseVersion: e.baseVer,
-			Base: newFieldSet(read(e.base), byItem), Content: newFieldSet(read(e.want), byItem)})
+	in, err := NewCombinedInput(read(current), subs)
+	if err != nil {
+		panic(err)
 	}
 	return in
 }
@@ -81,9 +76,9 @@ func eachReviewType(t *testing.T, f func(t *testing.T, read func(reviewContent) 
 func TestCombinedConflictingValuesTheChosenOneReplacesTheOther(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		live := reviewContent{notes: "live"}
-		plan := NewCombinedPlan(buildInput(read, live, 1,
-			edit{id: "B", base: live, want: reviewContent{notes: "b"}, baseVer: 1},
-			edit{id: "C", base: live, want: reviewContent{notes: "c"}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, live,
+			edit{id: "B", base: live, want: reviewContent{notes: "b"}},
+			edit{id: "C", base: live, want: reviewContent{notes: "c"}}))
 		require.Len(t, plan.Slots, 1)
 		require.Len(t, plan.Slots[0].Proposals, 2)
 
@@ -101,7 +96,7 @@ func TestCombinedConflictingValuesTheChosenOneReplacesTheOther(t *testing.T) {
 func TestCombinedNothingIsPreselected(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		live := reviewContent{notes: "live"}
-		plan := NewCombinedPlan(buildInput(read, live, 1, edit{id: "B", base: live, want: reviewContent{notes: "b"}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, live, edit{id: "B", base: live, want: reviewContent{notes: "b"}}))
 		_, err := plan.Resolve(nil, nil)
 		assert.ErrorIs(t, err, ErrChoiceRequired)
 		_, err = plan.Resolve(map[slotRef]int{plan.Slots[0].Ref: 7}, nil)
@@ -112,9 +107,9 @@ func TestCombinedNothingIsPreselected(t *testing.T) {
 func TestCombinedKeepingCurrentRejectsEveryoneWithAModeAndPublishesNothing(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		live := reviewContent{notes: "live"}
-		plan := NewCombinedPlan(buildInput(read, live, 1,
-			edit{id: "B", base: live, want: reviewContent{notes: "b"}, baseVer: 1},
-			edit{id: "C", base: live, want: reviewContent{notes: "c"}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, live,
+			edit{id: "B", base: live, want: reviewContent{notes: "b"}},
+			edit{id: "C", base: live, want: reviewContent{notes: "c"}}))
 		picks := map[slotRef]int{plan.Slots[0].Ref: PickKeep}
 		_, err := plan.Resolve(picks, map[string]RejectMode{"B": ModeReturn})
 		assert.ErrorIs(t, err, ErrModeRequired, "C has no mode")
@@ -131,15 +126,15 @@ func TestCombinedKeepingCurrentRejectsEveryoneWithAModeAndPublishesNothing(t *te
 func TestCombinedASingleCleanSubmissionBecomesLiveItself(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		live := reviewContent{notes: "live"}
-		e := edit{id: "B", base: live, want: reviewContent{notes: "b"}, baseVer: 1}
-		plan := NewCombinedPlan(buildInput(read, live, 1, e))
+		e := edit{id: "B", base: live, want: reviewContent{notes: "b"}}
+		plan := NewCombinedPlan(buildInput(read, live, e))
 		res, err := plan.Resolve(map[slotRef]int{plan.Slots[0].Ref: 0}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, "B", res.Promoted)
 		assert.Equal(t, models.VersionStateLive, res.Submissions[0].State)
 
 		// The record moved on since its base: a derived version is needed.
-		moved := buildInput(read, reviewContent{notes: "live2"}, 2, e)
+		moved := buildInput(read, reviewContent{notes: "live2"}, e)
 		plan = NewCombinedPlan(moved)
 		assert.Equal(t, []string{"B"}, plan.Slots[0].LiveChanged, "warns that the field changed live")
 		res, err = plan.Resolve(map[slotRef]int{plan.Slots[0].Ref: 0}, nil)
@@ -152,8 +147,8 @@ func TestCombinedASingleCleanSubmissionBecomesLiveItself(t *testing.T) {
 func TestCombinedAProposalEqualToTheCurrentValueNeedsNoChoiceAndCountsAsApplied(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		base := reviewContent{notes: "old"}
-		plan := NewCombinedPlan(buildInput(read, reviewContent{notes: "same"}, 2,
-			edit{id: "B", base: base, want: reviewContent{notes: "same"}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, reviewContent{notes: "same"},
+			edit{id: "B", base: base, want: reviewContent{notes: "same"}}))
 		res, err := plan.Resolve(nil, nil)
 		require.NoError(t, err)
 		assert.False(t, res.ChangesCurrent)
@@ -166,9 +161,9 @@ func tag(name, value string) modelcore.Tag { return modelcore.Tag{Name: name, Va
 func TestCombinedTagsOneNameIsOneChoiceIgnoringCase(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		none := reviewContent{}
-		plan := NewCombinedPlan(buildInput(read, none, 1,
-			edit{id: "B", base: none, want: reviewContent{tags: []modelcore.Tag{tag("Horror", "x")}}, baseVer: 1},
-			edit{id: "C", base: none, want: reviewContent{tags: []modelcore.Tag{tag(" horror", "y")}}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, none,
+			edit{id: "B", base: none, want: reviewContent{tags: []modelcore.Tag{tag("Horror", "x")}}},
+			edit{id: "C", base: none, want: reviewContent{tags: []modelcore.Tag{tag(" horror", "y")}}}))
 		require.Len(t, plan.Slots, 1, "one name, two contents")
 		assert.Len(t, plan.Slots[0].Proposals, 2)
 
@@ -183,9 +178,9 @@ func TestCombinedTagsOneNameIsOneChoiceIgnoringCase(t *testing.T) {
 func TestCombinedTagsWithDifferentNamesAreIndependentAndAddedLast(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		live := reviewContent{tags: []modelcore.Tag{tag("keep", "")}}
-		plan := NewCombinedPlan(buildInput(read, live, 1,
-			edit{id: "B", base: live, want: reviewContent{tags: []modelcore.Tag{tag("keep", ""), tag("b", "")}}, baseVer: 1},
-			edit{id: "C", base: live, want: reviewContent{tags: []modelcore.Tag{tag("keep", ""), tag("c", "")}}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, live,
+			edit{id: "B", base: live, want: reviewContent{tags: []modelcore.Tag{tag("keep", ""), tag("b", "")}}},
+			edit{id: "C", base: live, want: reviewContent{tags: []modelcore.Tag{tag("keep", ""), tag("c", "")}}}))
 		require.Len(t, plan.Slots, 2)
 		picks := map[slotRef]int{}
 		for _, s := range plan.Slots {
@@ -202,9 +197,9 @@ func TestCombinedTagsWithDifferentNamesAreIndependentAndAddedLast(t *testing.T) 
 func TestCombinedATagRemovalIsAppliedWhenTheItemEndsOffAndNotReplaced(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		live := reviewContent{tags: []modelcore.Tag{tag("old", "1")}}
-		plan := NewCombinedPlan(buildInput(read, live, 1,
-			edit{id: "B", base: live, want: reviewContent{}, baseVer: 1},
-			edit{id: "C", base: live, want: reviewContent{tags: []modelcore.Tag{tag("old", "2")}}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, live,
+			edit{id: "B", base: live, want: reviewContent{}},
+			edit{id: "C", base: live, want: reviewContent{tags: []modelcore.Tag{tag("old", "2")}}}))
 		require.Len(t, plan.Slots, 1)
 		removal := -2
 		for i, p := range plan.Slots[0].Proposals {
@@ -227,24 +222,24 @@ func prop(name, kind, value string) modelcore.Property {
 func TestCombinedAPropertyWithNoKindKeepsTheCurrentKind(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		live := reviewContent{props: []modelcore.Property{prop("Pages", "number", "100")}}
-		plan := NewCombinedPlan(buildInput(read, live, 1,
-			edit{id: "B", base: live, want: reviewContent{props: []modelcore.Property{prop("pages", "", "120")}}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, live,
+			edit{id: "B", base: live, want: reviewContent{props: []modelcore.Property{prop("pages", "", "120")}}}))
 		res, err := plan.Resolve(map[slotRef]int{plan.Slots[0].Ref: 0}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, []any{prop("pages", "number", "120")}, listOf(res, "properties"))
 
 		// A proposal that differs only by an empty kind isn't a change.
 		same := reviewContent{props: []modelcore.Property{prop("Pages", "", "100")}}
-		assert.Empty(t, NewCombinedPlan(buildInput(read, live, 1, edit{id: "B", base: live, want: same, baseVer: 1})).Slots)
+		assert.Empty(t, NewCombinedPlan(buildInput(read, live, edit{id: "B", base: live, want: same})).Slots)
 	})
 }
 
 func TestCombinedAPropertyNameIsOneChoiceAndDifferentNamesAreIndependent(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		none := reviewContent{}
-		plan := NewCombinedPlan(buildInput(read, none, 1,
-			edit{id: "B", base: none, want: reviewContent{props: []modelcore.Property{prop("Author", "text", "A")}}, baseVer: 1},
-			edit{id: "C", base: none, want: reviewContent{props: []modelcore.Property{prop("author", "text", "B"), prop("Year", "number", "1999")}}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, none,
+			edit{id: "B", base: none, want: reviewContent{props: []modelcore.Property{prop("Author", "text", "A")}}},
+			edit{id: "C", base: none, want: reviewContent{props: []modelcore.Property{prop("author", "text", "B"), prop("Year", "number", "1999")}}}))
 		require.Len(t, plan.Slots, 2, "author is one choice, year another")
 		assert.Equal(t, slotName, plan.Slots[0].Kind)
 	})
@@ -253,8 +248,8 @@ func TestCombinedAPropertyNameIsOneChoiceAndDifferentNamesAreIndependent(t *test
 func TestCombinedARepeatedPropertyNameMakesEachNameAndValueItsOwnItem(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		live := reviewContent{props: []modelcore.Property{prop("Author", "text", "A"), prop("Author", "text", "B")}}
-		plan := NewCombinedPlan(buildInput(read, live, 1,
-			edit{id: "B", base: live, want: reviewContent{props: []modelcore.Property{prop("Author", "text", "A")}}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, live,
+			edit{id: "B", base: live, want: reviewContent{props: []modelcore.Property{prop("Author", "text", "A")}}}))
 		require.Len(t, plan.Slots, 1)
 		assert.Equal(t, slotItem, plan.Slots[0].Kind)
 		res, err := plan.Resolve(map[slotRef]int{plan.Slots[0].Ref: 0}, nil)
@@ -271,8 +266,8 @@ func TestCombinedLiveChangesTheSubmissionsDidntTouchStayAndOrderHolds(t *testing
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		base := reviewContent{tags: []modelcore.Tag{tag("a", "")}}
 		live := reviewContent{tags: []modelcore.Tag{tag("a", ""), tag("live", "")}}
-		plan := NewCombinedPlan(buildInput(read, live, 2,
-			edit{id: "B", base: base, want: reviewContent{tags: []modelcore.Tag{tag("a", ""), tag("b", "")}}, baseVer: 1}))
+		plan := NewCombinedPlan(buildInput(read, live,
+			edit{id: "B", base: base, want: reviewContent{tags: []modelcore.Tag{tag("a", ""), tag("b", "")}}}))
 		require.Len(t, plan.Slots, 1)
 		res, err := plan.Resolve(map[slotRef]int{plan.Slots[0].Ref: 0}, nil)
 		require.NoError(t, err)
@@ -287,9 +282,9 @@ func TestCombinedLinkItemsAreOnOrOffAndNeverReplaced(t *testing.T) {
 	}
 	set := func(pubs []string, cr []models.Credit) fieldSet { return newFieldSet(read(pubs, cr), false) }
 	a := models.Credit{PersonID: "p1", Role: "author"}
-	in := CombinedInput{CurrentVersion: 1, Current: set([]string{"x"}, []models.Credit{a}), Submissions: []CombinedSubmission{
-		{ID: "B", BaseVersion: 1, Base: set([]string{"x"}, []models.Credit{a}), Content: set([]string{"x", "p1"}, []models.Credit{a})},
-		{ID: "C", BaseVersion: 1, Base: set([]string{"x"}, []models.Credit{a}), Content: set([]string{"x", "p2"}, nil)},
+	in := CombinedInput{Current: set([]string{"x"}, []models.Credit{a}), Submissions: []CombinedSubmission{
+		{ID: "B", Base: set([]string{"x"}, []models.Credit{a}), Content: set([]string{"x", "p1"}, []models.Credit{a})},
+		{ID: "C", Base: set([]string{"x"}, []models.Credit{a}), Content: set([]string{"x", "p2"}, nil)},
 	}}
 	plan := NewCombinedPlan(in)
 	picks := map[slotRef]int{}
@@ -315,4 +310,103 @@ func listOf(res *Resolution, field string) []any {
 		out = append(out, l.by[k])
 	}
 	return out
+}
+
+func TestCombinedALiveCreditChangeStopsAnotherwiseCleanSubmissionFromBeingPromoted(t *testing.T) {
+	a := models.Credit{PersonID: "p1", Role: "author"}
+	live := models.Credit{PersonID: "p9", Role: "editor"}
+	read := func(pubs []string, cr []models.Credit) versionFields {
+		return volumeVersionFields(&models.VolumeVersion{PublisherIds: pubs}, cr)
+	}
+	in, err := NewCombinedInput(read([]string{"x"}, []models.Credit{a, live}), []SubmissionVersions{
+		{ID: "B", Base: read([]string{"x"}, []models.Credit{a}), Content: read([]string{"x", "p1"}, []models.Credit{a})},
+	})
+	require.NoError(t, err)
+	plan := NewCombinedPlan(in)
+	res, err := plan.Resolve(map[slotRef]int{{"publisher_ids", "p1"}: 0}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, res.Promoted, "the version number is unchanged but the live credit would be dropped")
+	assert.Equal(t, models.VersionStatePartiallyAccepted, res.Submissions[0].State)
+	assert.Contains(t, listOf(res, "credits"), any(live))
+}
+
+func TestCombinedANoKindPropertyIsNotPromotedAsIs(t *testing.T) {
+	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
+		live := reviewContent{props: []modelcore.Property{prop("Pages", "number", "100")}}
+		plan := NewCombinedPlan(buildInput(read, live,
+			edit{id: "B", base: live, want: reviewContent{props: []modelcore.Property{prop("Pages", "", "120")}}}))
+		res, err := plan.Resolve(map[slotRef]int{plan.Slots[0].Ref: 0}, nil)
+		require.NoError(t, err)
+		assert.Empty(t, res.Promoted, "the result carries the kind the submission left out")
+	})
+}
+
+func TestCombinedSystemsAndTheirNamesAreChosenTogether(t *testing.T) {
+	read := func(ids []string, titles map[string]string) versionFields {
+		return volumeVersionFields(&models.VolumeVersion{SystemIds: ids, SystemTitles: titles}, nil)
+	}
+	live := read([]string{"s1"}, map[string]string{"s1": "One"})
+	in, err := NewCombinedInput(live, []SubmissionVersions{
+		{ID: "B", Base: live, Content: read([]string{"s1", "s2"}, map[string]string{"s1": "One", "s2": "Two"})},
+		{ID: "C", SubmittedAt: time.Now().Add(time.Second), Base: live, Content: read([]string{"s1", "s3"}, map[string]string{"s1": "One", "s3": "Three"})},
+	})
+	require.NoError(t, err)
+	plan := NewCombinedPlan(in)
+	require.Len(t, plan.Slots, 1, "ids and titles are one choice")
+	res, err := plan.Resolve(map[slotRef]int{plan.Slots[0].Ref: 0}, nil)
+	require.NoError(t, err)
+	got := res.Result["system_ids"].by[""].(SystemSelection)
+	assert.Equal(t, []string{"s1", "s2"}, got.IDs)
+	assert.Equal(t, map[string]string{"s1": "One", "s2": "Two"}, got.Titles)
+	assert.Nil(t, res.Result["system_titles"])
+}
+
+func TestCombinedRefusesPicksAndModesItDoesNotAsk(t *testing.T) {
+	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
+		live := reviewContent{notes: "live"}
+		plan := NewCombinedPlan(buildInput(read, live, edit{id: "B", base: live, want: reviewContent{notes: "b"}}))
+		ref := plan.Slots[0].Ref
+		_, err := plan.Resolve(map[slotRef]int{ref: 0, {"nope", ""}: 0}, nil)
+		assert.ErrorIs(t, err, ErrBadChoice, "a slot not in the plan")
+		_, err = plan.Resolve(map[slotRef]int{ref: 0}, map[string]RejectMode{"ghost": ModeReturn})
+		assert.ErrorIs(t, err, ErrBadChoice, "a submission not in the review")
+		_, err = plan.Resolve(map[slotRef]int{ref: 0}, map[string]RejectMode{"B": ModeReturn})
+		assert.ErrorIs(t, err, ErrBadChoice, "a mode for a submission with changes applied")
+	})
+}
+
+func TestCombinedSubmissionsMustBeOldestFirst(t *testing.T) {
+	read := reviewTypes[0].read
+	now := time.Now()
+	_, err := NewCombinedInput(read(reviewContent{}), []SubmissionVersions{
+		{ID: "late", SubmittedAt: now.Add(time.Minute), Base: read(reviewContent{}), Content: read(reviewContent{notes: "x"})},
+		{ID: "early", SubmittedAt: now, Base: read(reviewContent{}), Content: read(reviewContent{notes: "y"})},
+	})
+	assert.ErrorIs(t, err, ErrSubmissionOrder)
+}
+
+func TestCombinedAValueKeptAtItsCurrentContentIsNotReplacedByAnEqualProposal(t *testing.T) {
+	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
+		base := reviewContent{notes: "old"}
+		plan := NewCombinedPlan(buildInput(read, reviewContent{notes: "same"},
+			edit{id: "B", base: base, want: reviewContent{notes: "b"}},
+			edit{id: "C", base: base, want: reviewContent{notes: "same"}}))
+		res, err := plan.Resolve(map[slotRef]int{plan.Slots[0].Ref: PickKeep}, map[string]RejectMode{"B": ModeReturn})
+		require.NoError(t, err)
+		assert.Equal(t, OutcomeNotApplied, outcomes(res.Submissions[0])["notes/"], "the field keeps the current value")
+		assert.Equal(t, OutcomeApplied, outcomes(res.Submissions[1])["notes/"])
+	})
+}
+
+func TestCombinedAnOutcomeRecordHoldsNoOtherSubmissionsIdentity(t *testing.T) {
+	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
+		live := reviewContent{notes: "live"}
+		plan := NewCombinedPlan(buildInput(read, live,
+			edit{id: "sub-bee", base: live, want: reviewContent{notes: "b"}},
+			edit{id: "sub-cee", base: live, want: reviewContent{notes: "c"}}))
+		res, err := plan.Resolve(map[slotRef]int{plan.Slots[0].Ref: 0}, nil)
+		require.NoError(t, err)
+		assert.NotContains(t, fmt.Sprintf("%+v", res.Submissions[1].Records), "sub-bee")
+		assert.NotContains(t, fmt.Sprintf("%+v", res.Submissions[0].Records), "sub-cee")
+	})
 }

@@ -3,8 +3,11 @@ package data
 import (
 	"errors"
 	"fmt"
+	"reflect"
+	"time"
 
 	"github.com/sweetrpg/catalog-objects.go/models"
+	modelcore "github.com/sweetrpg/model-core.go/models"
 )
 
 // A combined review decides every submitted edit of one published record at once. The reviewer
@@ -47,20 +50,56 @@ const (
 	OutcomeNotApplied ChangeOutcome = "not_applied"
 )
 
-// CombinedSubmission is one submitted edit: its content, and the version it was based on, with
-// that version's content, which is what its changes are measured against.
+// CombinedSubmission is one submitted edit: its content, and the content of the version it was
+// based on, which is what its changes are measured against.
 type CombinedSubmission struct {
-	ID          string
-	BaseVersion int
-	Base        fieldSet
-	Content     fieldSet
+	ID      string
+	Base    fieldSet
+	Content fieldSet
 }
 
 // CombinedInput is a record's current version and its submitted edits, oldest first.
 type CombinedInput struct {
-	CurrentVersion int
-	Current        fieldSet
-	Submissions    []CombinedSubmission
+	Current     fieldSet
+	Submissions []CombinedSubmission
+}
+
+// SubmissionVersions is a submitted edit as read from storage.
+type SubmissionVersions struct {
+	ID          string
+	SubmittedAt time.Time
+	Base        versionFields
+	Content     versionFields
+}
+
+// ErrSubmissionOrder is returned when submissions aren't oldest first: that order decides where
+// added items land.
+var ErrSubmissionOrder = errors.New("submissions must be ordered oldest first")
+
+// NewCombinedInput builds the input from the record's current version and its submitted edits,
+// oldest first. It decides how properties are keyed from every version it is given, so all of
+// them agree.
+func NewCombinedInput(current versionFields, subs []SubmissionVersions) (CombinedInput, error) {
+	all := []versionFields{current}
+	for i, s := range subs {
+		if i > 0 && s.SubmittedAt.Before(subs[i-1].SubmittedAt) {
+			return CombinedInput{}, ErrSubmissionOrder
+		}
+		all = append(all, s.Base, s.Content)
+	}
+	var props [][]modelcore.Property
+	for _, v := range all {
+		if v.get != nil {
+			p, _ := v.get("properties").([]modelcore.Property)
+			props = append(props, p)
+		}
+	}
+	byItem := propertiesByItem(props...)
+	in := CombinedInput{Current: newFieldSet(current, byItem)}
+	for _, s := range subs {
+		in.Submissions = append(in.Submissions, CombinedSubmission{ID: s.ID, Base: newFieldSet(s.Base, byItem), Content: newFieldSet(s.Content, byItem)})
+	}
+	return in, nil
 }
 
 // Proposal is one distinct content proposed for a slot, with the submissions that proposed it.
@@ -207,8 +246,10 @@ type Resolution struct {
 	Result fieldSet
 	// ChangesCurrent is false when nothing differs from the current version, so no version is made.
 	ChangesCurrent bool
-	// Promoted names the submission that becomes live itself: the only submission, based on the
-	// current version, with every change applied. Empty when a derived version is needed.
+	// Promoted names the submission that becomes live itself: the only submission, whose base
+	// content is the current content and whose content is exactly the result. Credits aren't
+	// versioned, so this compares content, never version numbers. Empty when a derived version
+	// is needed.
 	Promoted    string
 	Submissions []SubmissionResult
 }
@@ -216,6 +257,9 @@ type Resolution struct {
 // Resolve applies the reviewer's picks (an index into a slot's Proposals, or PickKeep) and reject
 // modes (per submission ID).
 func (p *CombinedPlan) Resolve(picks map[slotRef]int, modes map[string]RejectMode) (*Resolution, error) {
+	if err := p.checkKnown(picks, modes); err != nil {
+		return nil, err
+	}
 	results, err := p.slotResults(picks)
 	if err != nil {
 		return nil, err
@@ -226,22 +270,64 @@ func (p *CombinedPlan) Resolve(picks map[slotRef]int, modes map[string]RejectMod
 			res.ChangesCurrent = true
 		}
 	}
-	allApplied := true
 	for _, sub := range p.in.Submissions {
-		sr, applied, every := p.submissionResult(sub, results)
-		allApplied = allApplied && every
+		sr, applied := p.submissionResult(sub, results)
 		if applied {
+			if _, extra := modes[sub.ID]; extra {
+				return nil, fmt.Errorf("submission %s has changes applied and takes no reject mode: %w", sub.ID, ErrBadChoice)
+			}
 			sr.State = models.VersionStatePartiallyAccepted
 		} else if sr.State, err = closedState(sub.ID, modes); err != nil {
 			return nil, err
 		}
 		res.Submissions = append(res.Submissions, sr)
 	}
-	if len(p.in.Submissions) == 1 && allApplied && p.in.Submissions[0].BaseVersion == p.in.CurrentVersion {
+	if only := p.in.Submissions; len(only) == 1 && equalFieldSets(only[0].Base, p.in.Current) && equalFieldSets(only[0].Content, res.Result) {
 		res.Promoted = p.in.Submissions[0].ID
 		res.Submissions[0].State = models.VersionStateLive
 	}
 	return res, nil
+}
+
+// checkKnown refuses a pick for a slot or a mode for a submission the review doesn't have.
+func (p *CombinedPlan) checkKnown(picks map[slotRef]int, modes map[string]RejectMode) error {
+	known := map[slotRef]bool{}
+	for _, sl := range p.Slots {
+		known[sl.Ref] = true
+	}
+	for r := range picks {
+		if !known[r] {
+			return fmt.Errorf("%s %q is not in this review: %w", r.Field, r.Key, ErrBadChoice)
+		}
+	}
+	ids := map[string]bool{}
+	for _, s := range p.in.Submissions {
+		ids[s.ID] = true
+	}
+	for id := range modes {
+		if !ids[id] {
+			return fmt.Errorf("submission %s is not in this review: %w", id, ErrBadChoice)
+		}
+	}
+	return nil
+}
+
+func equalFieldSets(a, b fieldSet) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for f, la := range a {
+		lb := b[f]
+		if lb == nil || len(la.keys) != len(lb.keys) {
+			return false
+		}
+		for k, v := range la.by {
+			if w, ok := lb.by[k]; !ok || !reflect.DeepEqual(v, w) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func closedState(id string, modes map[string]RejectMode) (models.VersionState, error) {
@@ -279,28 +365,27 @@ func (p *CombinedPlan) slotResults(picks map[slotRef]int) (map[slotRef]any, erro
 }
 
 // submissionResult derives one submission's outcome record from the result. applied is true if
-// any change was applied or replaced; every is true if all were applied as proposed.
-func (p *CombinedPlan) submissionResult(sub CombinedSubmission, results map[slotRef]any) (sr SubmissionResult, applied, every bool) {
+// any change was applied or replaced.
+func (p *CombinedPlan) submissionResult(sub CombinedSubmission, results map[slotRef]any) (sr SubmissionResult, applied bool) {
 	sr.ID = sub.ID
-	every = true
 	for _, ch := range p.in.changesOf(sub) {
 		outcome := p.outcomeOf(sub.ID, ch, results[ch.ref])
 		applied = applied || outcome != OutcomeNotApplied
-		every = every && outcome == OutcomeApplied
 		sr.Records = append(sr.Records, OutcomeRecord{Field: ch.ref.Field, Key: ch.ref.Key, Proposed: ch.proposed, Outcome: outcome, Result: results[ch.ref]})
 	}
-	return sr, applied, every
+	return sr, applied
 }
 
 // outcomeOf: applied if the result is what the submission proposed; replaced if the field or name
-// ends with another submission's value; otherwise not applied. An item on a list is never
-// replaced, because the list can hold several.
+// ends with another submission's value, different from the current one; otherwise not applied.
+// An item on a list is never replaced, because the list can hold several. Credits are items keyed
+// by person and role, so two submissions can't propose different content for one credit.
 func (p *CombinedPlan) outcomeOf(sub string, ch change, result any) ChangeOutcome {
 	if sameContent(result, ch.proposed) {
 		return OutcomeApplied
 	}
 	slot := p.slot(ch.ref)
-	if slot.Kind == slotItem || result == nil {
+	if slot.Kind == slotItem || result == nil || sameContent(result, slot.Current) {
 		return OutcomeNotApplied
 	}
 	for _, prop := range slot.Proposals {
