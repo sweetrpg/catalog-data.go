@@ -67,8 +67,8 @@ func removeOrphanMeta(c context.Context, collection, metaID string) {
 // a version already live with a reviewer finishes a pointer move a crash left at 0, and
 // otherwise changes nothing.
 //
-// The state check and the writes are separate steps, so a retract or withdraw that lands between
-// them can be overwritten. Task 1.5 (conditional claims on submitted versions) closes that race.
+// acceptVersion holds a review claim around this call, so a retract or a second review can't
+// land between its state check and its writes.
 func (cfg entityVersioningConfig[T]) acceptFirstPublication(c context.Context, id string, version int, submitted *T, selectedFields []string, reviewedBy string, reviewNote *string) (*T, []string, error) {
 	meta, err := cfg.getMeta(c, id)
 	if err != nil {
@@ -81,7 +81,7 @@ func (cfg entityVersioningConfig[T]) acceptFirstPublication(c context.Context, i
 
 	if firstPublicationDone(lc.State, lc.ReviewedBy) {
 		if !isPublished(meta.CurrentVersion) {
-			if err := cfg.setMetaCurrentVersion(c, id, version, reviewedBy); err != nil {
+			if err := movePointerFromZero(c, cfg.metaCollection, id, version, reviewedBy); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -95,7 +95,7 @@ func (cfg entityVersioningConfig[T]) acceptFirstPublication(c context.Context, i
 	if err := cfg.setVersionState(c, id, version, firstPublicationFields(reviewedBy, now, reviewNote)); err != nil {
 		return nil, nil, err
 	}
-	if err := cfg.setMetaCurrentVersion(c, id, version, reviewedBy); err != nil {
+	if err := movePointerFromZero(c, cfg.metaCollection, id, version, reviewedBy); err != nil {
 		return nil, nil, err
 	}
 	lc.State = models.VersionStateLive
@@ -188,7 +188,7 @@ func acceptFirstVolumePublication(c context.Context, id string, version int, sub
 
 	if firstPublicationDone(submitted.State, submitted.ReviewedBy) {
 		if !isPublished(meta.CurrentVersion) {
-			if err := setVolumeMetaCurrentVersion(c, id, version, reviewedBy); err != nil {
+			if err := movePointerFromZero(c, volumeMetaCollection, id, version, reviewedBy); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -222,7 +222,7 @@ func acceptFirstVolumePublication(c context.Context, id string, version int, sub
 	if err := setVolumeVersionState(c, id, version, update); err != nil {
 		return nil, nil, err
 	}
-	if err := setVolumeMetaCurrentVersion(c, id, version, reviewedBy); err != nil {
+	if err := movePointerFromZero(c, volumeMetaCollection, id, version, reviewedBy); err != nil {
 		return nil, nil, err
 	}
 

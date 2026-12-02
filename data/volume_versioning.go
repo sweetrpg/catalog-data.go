@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -289,6 +290,11 @@ func intersectFields(fields, selected []string) []string {
 // version that goes live carries live ids rather than the version's own (still-unpromoted)
 // coverAssetId/sampleAssetIds.
 func AcceptVolumeVersion(c context.Context, id string, version int, selectedFields []string, reviewedBy string, reviewNote *string, liveCoverAssetId *string, liveSampleAssetIds []string) (*vo.VolumeVersionVO, []string, error) {
+	release, err := claimForReview(c, volumeVersionCollection, id, version, reviewedBy)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
 	submitted, err := getVolumeVersion(c, id, version)
 	if err != nil {
 		return nil, nil, err
@@ -502,6 +508,11 @@ func ListPendingStagedAssetIds(c context.Context) (*PendingStagedAssetIds, error
 // RejectVolumeVersion marks a submitted version rejected, with an optional note. The record's
 // current-version pointer is unchanged.
 func RejectVolumeVersion(c context.Context, id string, version int, reviewedBy string, reviewNote *string) error {
+	release, err := claimForReview(c, volumeVersionCollection, id, version, reviewedBy)
+	if err != nil {
+		return err
+	}
+	defer release()
 	submitted, err := getVolumeVersion(c, id, version)
 	if err != nil {
 		return err
@@ -539,9 +550,10 @@ func RetractVolumeVersion(c context.Context, id string, version int, submitterID
 		return nil, fmt.Errorf("volume %s: version %d is not submitted (state: %s)", id, version, submitted.State)
 	}
 
-	if err := setVolumeVersionState(c, id, version, bson.D{
-		{Key: "state", Value: string(models.VersionStateWithdrawn)},
-	}); err != nil {
+	if err := withdrawUnclaimed(c, volumeVersionCollection, VersionRef{id, version}, submitterID); err != nil {
+		if errors.Is(err, errNotClaimable) {
+			return nil, fmt.Errorf("volume %s: version %d is not submitted", id, version)
+		}
 		return nil, err
 	}
 	submitted.State = models.VersionStateWithdrawn

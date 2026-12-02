@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -433,6 +434,11 @@ func (cfg entityVersioningConfig[T]) versionOf(v *T) int {
 // acceptVersion reviews a submitted version - see AcceptVolumeVersion's doc comment for the full
 // accept-all/accept-selected/conflict semantics this mirrors exactly, minus staged-asset handling.
 func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string, version int, selectedFields []string, reviewedBy string, reviewNote *string) (*T, []string, error) {
+	release, err := claimForReview(c, cfg.versionCollection, id, version, reviewedBy)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
 	submitted, err := cfg.getVersion(c, id, version)
 	if err != nil {
 		return nil, nil, err
@@ -566,6 +572,11 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 
 // rejectVersion marks a submitted version rejected, with an optional note.
 func (cfg entityVersioningConfig[T]) rejectVersion(c context.Context, id string, version int, reviewedBy string, reviewNote *string) error {
+	release, err := claimForReview(c, cfg.versionCollection, id, version, reviewedBy)
+	if err != nil {
+		return err
+	}
+	defer release()
 	submitted, err := cfg.getVersion(c, id, version)
 	if err != nil {
 		return err
@@ -599,7 +610,10 @@ func (cfg entityVersioningConfig[T]) retractVersion(c context.Context, id string
 	if lc.State != models.VersionStateSubmitted {
 		return nil, fmt.Errorf("%s %s: version %d is not submitted", cfg.typeName, id, version)
 	}
-	if err := cfg.setVersionState(c, id, version, bson.D{{Key: "state", Value: string(models.VersionStateWithdrawn)}}); err != nil {
+	if err := withdrawUnclaimed(c, cfg.versionCollection, VersionRef{id, version}, submitterID); err != nil {
+		if errors.Is(err, errNotClaimable) {
+			return nil, fmt.Errorf("%s %s: version %d is not submitted", cfg.typeName, id, version)
+		}
 		return nil, err
 	}
 	lc.State = models.VersionStateWithdrawn
