@@ -7,18 +7,23 @@ import (
 	"time"
 
 	"github.com/sweetrpg/catalog-objects.go/models"
+	"github.com/sweetrpg/common.go/logging"
 	"github.com/sweetrpg/mongodb.go/database"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // ErrReviewInProgress is returned when a version is claimed by a review that hasn't finished.
 // catalog-api maps it to 409 review_in_progress.
 var ErrReviewInProgress = errors.New("review_in_progress")
 
-// errNotClaimable means the version is missing or no longer submitted. Callers fall through to
-// their own state checks, which already say why.
-var errNotClaimable = errors.New("version is not submitted")
+// errNotClaimable means the version exists but is no longer submitted; errClaimMissing means it
+// doesn't exist. Callers fall through to their own checks, which already say why.
+var (
+	errNotClaimable = errors.New("version is not submitted")
+	errClaimMissing = errors.New("version not found")
+)
 
 // VersionRef names one version of one record.
 type VersionRef struct {
@@ -33,7 +38,10 @@ func (r VersionRef) filter() bson.D {
 // claimVersions takes an exclusive review claim on every ref, or on none. Each claim is a
 // conditional write on {state: submitted, no claim}, so of two racing claimants exactly one wins.
 // A version already claimed gives ErrReviewInProgress; one that isn't submitted gives
-// errNotClaimable. The returned token is needed to release.
+// errNotClaimable; a missing one gives errClaimMissing. The returned token is needed to release.
+//
+// Claims are per version. Claiming a whole record and moving its current-version pointer
+// conditionally, for concurrent edits of one record, belong to the combined review (task 1.7c).
 func claimVersions(c context.Context, collection string, refs []VersionRef, by string) (string, error) {
 	token := primitive.NewObjectID().Hex()
 	claim := bson.D{{Key: "by", Value: by}, {Key: "token", Value: token}, {Key: "at", Value: time.Now()}}
@@ -45,7 +53,13 @@ func claimVersions(c context.Context, collection string, refs []VersionRef, by s
 		if err == nil && res.MatchedCount == 1 {
 			continue
 		}
-		releaseClaims(c, collection, refs[:i], token)
+		// A failed write may still have been applied, so roll back ref too. Roll back even if c
+		// was cancelled, or the claims would be stuck.
+		rollback := refs[:i]
+		if err != nil {
+			rollback = refs[:i+1]
+		}
+		releaseClaims(context.WithoutCancel(c), collection, rollback, token)
 		if err != nil {
 			return "", err
 		}
@@ -60,7 +74,12 @@ func claimRefusal(c context.Context, collection string, ref VersionRef) error {
 		Claim *models.ReviewClaim `bson:"claim"`
 	}
 	err := database.Db.Collection(collection).FindOne(c, ref.filter()).Decode(&doc)
-	if err == nil && doc.Claim != nil {
+	switch {
+	case errors.Is(err, mongo.ErrNoDocuments):
+		return errClaimMissing
+	case err != nil:
+		return err
+	case doc.Claim != nil:
 		return fmt.Errorf("%s version %d: %w", ref.RecordID, ref.Version, ErrReviewInProgress)
 	}
 	return errNotClaimable
@@ -81,7 +100,7 @@ func releaseClaims(c context.Context, collection string, refs []VersionRef, toke
 func claimForReview(c context.Context, collection, id string, version int, by string) (release func(), err error) {
 	refs := []VersionRef{{RecordID: id, Version: version}}
 	token, err := claimVersions(c, collection, refs, by)
-	if errors.Is(err, errNotClaimable) {
+	if errors.Is(err, errNotClaimable) || errors.Is(err, errClaimMissing) {
 		return func() {}, nil
 	}
 	if err != nil {
@@ -106,7 +125,10 @@ func withdrawUnclaimed(c context.Context, collection string, ref VersionRef, sub
 	if res.MatchedCount == 1 {
 		return nil
 	}
-	return claimRefusal(c, collection, ref)
+	if err := claimRefusal(c, collection, ref); !errors.Is(err, errClaimMissing) {
+		return err
+	}
+	return ErrVersionNotFound
 }
 
 // reviewCollections maps the entity type names CancelReviewClaim accepts to version collections.
@@ -119,14 +141,42 @@ var reviewCollections = map[string]string{
 }
 
 // CancelReviewClaim removes whatever claim a version holds, for a review that crashed or was
-// abandoned. Steps already taken stay taken; accepting again resumes them, since every step is
-// safe to repeat. The caller must be a reviewer; this layer does not check.
-func CancelReviewClaim(c context.Context, entityType, recordID string, version int) error {
+// abandoned, and reports whether there was one. Steps already taken stay taken; accepting again
+// resumes them, since every step is safe to repeat. The caller must be a reviewer; this layer
+// does not check. cancelledBy and the claim's holder are logged.
+func CancelReviewClaim(c context.Context, entityType, recordID string, version int, cancelledBy string) (bool, error) {
 	collection, ok := reviewCollections[entityType]
 	if !ok {
-		return fmt.Errorf("unknown entity type %q", entityType)
+		return false, fmt.Errorf("unknown entity type %q", entityType)
 	}
-	_, err := database.Db.Collection(collection).UpdateOne(c, VersionRef{recordID, version}.filter(),
-		bson.D{{Key: "$unset", Value: bson.D{{Key: "claim", Value: ""}}}})
+	var before struct {
+		Claim *models.ReviewClaim `bson:"claim"`
+	}
+	err := database.Db.Collection(collection).FindOneAndUpdate(c, VersionRef{recordID, version}.filter(),
+		bson.D{{Key: "$unset", Value: bson.D{{Key: "claim", Value: ""}}}}).Decode(&before)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, ErrVersionNotFound
+	}
+	if err != nil {
+		return false, err
+	}
+	if before.Claim == nil {
+		return false, nil
+	}
+	logging.Logger.Warn("review claim cancelled", "type", entityType, "record", recordID, "version", version,
+		"cancelled_by", cancelledBy, "held_by", before.Claim.By, "claimed_at", before.Claim.At)
+	return true, nil
+}
+
+// movePointerFromZero publishes a first version: it moves the record's current-version pointer
+// from 0 to version, and does nothing if the pointer already moved, so repeats and races agree.
+func movePointerFromZero(c context.Context, metaCollection, recordID string, version int, actingUserID string) error {
+	_, err := database.Db.Collection(metaCollection).UpdateOne(c,
+		bson.D{{Key: "_id", Value: recordID}, {Key: "current_version", Value: 0}},
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "current_version", Value: version},
+			{Key: "updated_at", Value: time.Now()},
+			{Key: "updated_by", Value: actingUserID},
+		}}})
 	return err
 }

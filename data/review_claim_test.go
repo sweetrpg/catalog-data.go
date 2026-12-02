@@ -2,8 +2,10 @@ package data
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 )
@@ -78,7 +80,9 @@ func (s *FirstPublicationTestSuite) TestCancelThenAcceptResumesAStuckClaim() {
 			s.claim(typ, id)
 			require.ErrorIs(t, typ.accept(ctx, id, nil, "rev"), ErrReviewInProgress)
 
-			require.NoError(t, CancelReviewClaim(ctx, typ.name, id, 1))
+			cleared, err := CancelReviewClaim(ctx, typ.name, id, 1, "rev")
+			require.NoError(t, err)
+			require.True(t, cleared)
 			require.NoError(t, typ.accept(ctx, id, nil, "rev"))
 			require.EqualValues(t, 1, s.currentVersion(typ, id))
 			require.Equal(t, "live", s.state(typ, id))
@@ -164,4 +168,147 @@ func (s *FirstPublicationTestSuite) TestClaimingAVersionThatIsNotSubmittedIsRefu
 
 	_, err := claimVersions(s.T().Context(), typ.versionCollection, []VersionRef{{id, 1}}, "rev")
 	require.ErrorIs(s.T(), err, errNotClaimable)
+}
+
+func (s *FirstPublicationTestSuite) TestCancellingAnUnclaimedVersionReportsNothingCleared() {
+	typ := firstPublicationTypes()[0]
+	id := s.pending(typ)
+
+	cleared, err := CancelReviewClaim(s.T().Context(), typ.name, id, 1, "rev")
+	require.NoError(s.T(), err)
+	require.False(s.T(), cleared)
+	_, err = CancelReviewClaim(s.T().Context(), typ.name, "missing", 1, "rev")
+	require.ErrorIs(s.T(), err, ErrVersionNotFound)
+}
+
+func (s *FirstPublicationTestSuite) TestACancelledContextLeavesNoClaimBehind() {
+	typ := firstPublicationTypes()[0]
+	a, b := s.pending(typ), s.pending(typ)
+	ctx, cancel := context.WithCancel(s.T().Context())
+	cancel()
+
+	_, err := claimVersions(ctx, typ.versionCollection, []VersionRef{{a, 1}, {b, 1}}, "rev")
+	require.Error(s.T(), err)
+	require.NotContains(s.T(), s.versionDoc(typ, a), "claim")
+	require.NotContains(s.T(), s.versionDoc(typ, b), "claim")
+}
+
+func (s *FirstPublicationTestSuite) TestClaimingAMissingVersionIsDistinctFromNotSubmitted() {
+	typ := firstPublicationTypes()[0]
+	_, err := claimVersions(s.T().Context(), typ.versionCollection, []VersionRef{{"missing", 1}}, "rev")
+	require.ErrorIs(s.T(), err, errClaimMissing)
+}
+
+func (s *FirstPublicationTestSuite) TestRacingAcceptAndRejectHaveOneWinner() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			t, ctx := s.T(), s.T().Context()
+			for round := 0; round < 10; round++ {
+				id := s.pending(typ)
+				var wg sync.WaitGroup
+				var acceptErr, rejectErr error
+				wg.Add(2)
+				go func() { defer wg.Done(); acceptErr = typ.accept(ctx, id, nil, "rev") }()
+				go func() { defer wg.Done(); rejectErr = reviewActions[typ.name].reject(ctx, id, "rev2") }()
+				wg.Wait()
+
+				require.False(t, acceptErr == nil && rejectErr == nil, "both succeeded")
+				if acceptErr == nil {
+					require.Equal(t, "live", s.state(typ, id))
+					require.EqualValues(t, 1, s.currentVersion(typ, id))
+				} else {
+					require.Equal(t, "rejected", s.state(typ, id))
+					require.EqualValues(t, 0, s.currentVersion(typ, id))
+				}
+			}
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestRacingDoubleAcceptPublishesOnce() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			t, ctx := s.T(), s.T().Context()
+			id := s.pending(typ)
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			for i := range errs {
+				wg.Add(1)
+				go func() { defer wg.Done(); errs[i] = typ.accept(ctx, id, nil, "rev") }()
+			}
+			wg.Wait()
+
+			for _, err := range errs {
+				if err != nil {
+					require.ErrorIs(t, err, ErrReviewInProgress)
+				}
+			}
+			require.True(t, errs[0] == nil || errs[1] == nil)
+			require.Equal(t, "live", s.state(typ, id))
+			require.EqualValues(t, 1, s.currentVersion(typ, id))
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestRepeatAcceptsAfterACrashMoveThePointerOnce() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			t, ctx := s.T(), s.T().Context()
+			id := s.pending(typ)
+			// Crash after the version went live, before the pointer moved.
+			s.setVersionFields(typ, id, bson.M{"state": "live", "reviewed_by": "rev"})
+			var wg sync.WaitGroup
+			for i := 0; i < 4; i++ {
+				wg.Add(1)
+				go func() { defer wg.Done(); assert.NoError(t, typ.accept(ctx, id, nil, "rev2")) }()
+			}
+			wg.Wait()
+			require.EqualValues(t, 1, s.currentVersion(typ, id))
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestCrashMidAcceptKeepsItsClaimUntilCancelled() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			t, ctx := s.T(), s.T().Context()
+			id := s.pending(typ)
+			s.claim(typ, id)
+			s.setVersionFields(typ, id, bson.M{"state": "live", "reviewed_by": "rev"})
+
+			require.ErrorIs(t, typ.accept(ctx, id, nil, "rev2"), ErrReviewInProgress)
+			require.EqualValues(t, 0, s.currentVersion(typ, id))
+
+			_, err := CancelReviewClaim(ctx, typ.name, id, 1, "rev2")
+			require.NoError(t, err)
+			require.NoError(t, typ.accept(ctx, id, nil, "rev2"))
+			require.EqualValues(t, 1, s.currentVersion(typ, id))
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestANonOwnerRetractDoesNotRevealAClaim() {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() {
+			id := s.pending(typ)
+			s.claim(typ, id)
+
+			err := reviewActions[typ.name].retract(s.T().Context(), id, "mallory")
+			require.ErrorIs(s.T(), err, ErrVersionNotFound)
+			require.NotErrorIs(s.T(), err, ErrReviewInProgress)
+		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestClaimNeverAppearsInVersionJSON() {
+	typ := firstPublicationTypes()[0]
+	id := s.pending(typ)
+	token := s.claim(typ, id)
+
+	v, err := GetPublisherVersion(s.T().Context(), id, 1, VersionReader{UserID: "rev", Reviewer: true})
+	require.NoError(s.T(), err)
+	body, err := json.Marshal(v)
+	require.NoError(s.T(), err)
+	require.NotContains(s.T(), string(body), token)
+	require.NotContains(s.T(), string(body), "claim")
 }
