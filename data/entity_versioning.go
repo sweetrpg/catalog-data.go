@@ -447,9 +447,6 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 	if submittedLC.State != models.VersionStateSubmitted {
 		return nil, nil, fmt.Errorf("%s %s: version %d is not submitted (state: %s)", cfg.typeName, id, version, submittedLC.State)
 	}
-	if submittedLC.BaseVersion == nil {
-		return nil, nil, fmt.Errorf("%s %s: version %d has no base version to review against", cfg.typeName, id, version)
-	}
 
 	meta, err := cfg.getMeta(c, id)
 	if err != nil {

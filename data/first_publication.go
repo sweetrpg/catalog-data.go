@@ -8,6 +8,7 @@ import (
 
 	"github.com/sweetrpg/catalog-objects.go/models"
 	"github.com/sweetrpg/catalog-objects.go/vo"
+	"github.com/sweetrpg/common.go/logging"
 	"github.com/sweetrpg/mongodb.go/database"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -17,10 +18,17 @@ import (
 // no base to merge into. A never-published record is published whole or not at all.
 var ErrWholeVersionOnly = errors.New("a never-published record accepts the whole version only")
 
+// ErrSubmitterRequired is returned when a pending create names no submitter. A pending record
+// is visible to its submitter only, so one with no owner could never be read back.
+var ErrSubmitterRequired = errors.New("a pending record needs a submitter")
+
 // addPendingEntity creates a record a submitter proposed: meta with current_version 0 (never
 // published) and version 1 in state submitted. The record is invisible to every public read
 // until a reviewer accepts it.
 func (cfg entityVersioningConfig[T]) addPendingEntity(c context.Context, entity *T, submittedBy string) (*string, error) {
+	if submittedBy == "" {
+		return nil, ErrSubmitterRequired
+	}
 	now := time.Now()
 	metaID := primitive.NewObjectID().Hex()
 	meta := models.EntityMeta{
@@ -41,14 +49,26 @@ func (cfg entityVersioningConfig[T]) addPendingEntity(c context.Context, entity 
 	lc.SubmittedAt = now
 
 	if _, err := database.Insert[T](cfg.versionCollection, *entity); err != nil {
+		removeOrphanMeta(c, cfg.metaCollection, metaID)
 		return nil, err
 	}
 	return &metaID, nil
 }
 
+// removeOrphanMeta deletes a meta record whose first version failed to insert. Best effort: a
+// meta with no version reads as not found anyway, since its pointer is 0.
+func removeOrphanMeta(c context.Context, collection, metaID string) {
+	if _, err := database.Db.Collection(collection).DeleteOne(c, bson.D{{Key: "_id", Value: metaID}}); err != nil {
+		logging.Logger.Warn("pending create: orphan meta not removed", "collection", collection, "id", metaID, "error", err.Error())
+	}
+}
+
 // acceptFirstPublication publishes version 1 of a never-published record. Repeating it is safe:
 // a version already live with a reviewer finishes a pointer move a crash left at 0, and
 // otherwise changes nothing.
+//
+// The state check and the writes are separate steps, so a retract or withdraw that lands between
+// them can be overwritten. Task 1.5 (conditional claims on submitted versions) closes that race.
 func (cfg entityVersioningConfig[T]) acceptFirstPublication(c context.Context, id string, version int, submitted *T, selectedFields []string, reviewedBy string, reviewNote *string) (*T, []string, error) {
 	meta, err := cfg.getMeta(c, id)
 	if err != nil {
@@ -114,8 +134,16 @@ func firstPublicationFields(reviewedBy string, at time.Time, reviewNote *string)
 }
 
 // AddPendingVolume creates a volume a submitter proposed: never published, version 1 submitted.
-func AddPendingVolume(c context.Context, volume *vo.VolumeVO, submittedBy string) (*string, error) {
+// Live asset IDs are set at acceptance, so the volume's own CoverAssetId and SampleAssetIds are
+// ignored; the submitter's uploads ride on the version as staged IDs, which acceptance promotes.
+func AddPendingVolume(c context.Context, volume *vo.VolumeVO, submittedBy string, stagedCoverAssetId *string, stagedSampleAssetIds []string) (*string, error) {
+	if submittedBy == "" {
+		return nil, ErrSubmitterRequired
+	}
 	version := volumeVOToVersionFields(volume)
+	version.CoverAssetId, version.SampleAssetIds = "", nil
+	version.StagedCoverAssetId, version.StagedSampleAssetIds = stagedCoverAssetId, stagedSampleAssetIds
+	version.ReviewedBy, version.ReviewedAt, version.ReviewNote, version.ResultingVersion = nil, nil, nil, nil
 	if err := validateItems(version.Tags, version.Properties, nil, nil); err != nil {
 		return nil, err
 	}
@@ -141,6 +169,7 @@ func AddPendingVolume(c context.Context, volume *vo.VolumeVO, submittedBy string
 	version.SubmittedBy = submittedBy
 	version.SubmittedAt = now
 	if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, version); err != nil {
+		removeOrphanMeta(c, volumeMetaCollection, metaID)
 		return nil, err
 	}
 	return &metaID, nil
