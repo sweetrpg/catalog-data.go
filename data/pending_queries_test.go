@@ -145,13 +145,167 @@ func (s *PendingQueriesTestSuite) TestNameMatchIgnoresCaseAndHidesOthersPendingR
 	theirs := s.pendingPublisher(name, "bob")
 
 	ids := func(r VersionReader) []string {
-		items, err := FindPublisherNameMatches(ctx, r, "DRAGON press "+fmt.Sprint(os.Getpid()))
+		items, _, err := FindPublisherNameMatches(ctx, r, "DRAGON press "+fmt.Sprint(os.Getpid()))
 		require.NoError(t, err)
 		return recordIDs(items, func(v *vo.PublisherVersionVO) string { return v.RecordID })
 	}
 	require.ElementsMatch(t, []string{*live, mine}, ids(VersionReader{UserID: "alice"}))
 	require.ElementsMatch(t, []string{*live, mine, theirs}, ids(VersionReader{UserID: "rev", Reviewer: true}))
 	require.Equal(t, []string{*live}, ids(VersionReader{}))
+}
+
+func (s *PendingQueriesTestSuite) TestNameMatchDoesNotLeakPendingRecordsAcrossSubmitterIDsThatDifferByCase() {
+	t, ctx := s.T(), s.T().Context()
+	name := fmt.Sprintf("Case Press %d", os.Getpid())
+	upper := s.pendingPublisher(name, "Alice")
+	lower := s.pendingPublisher(name, "alice")
+
+	items, _, err := FindPublisherNameMatches(ctx, VersionReader{UserID: "alice"}, name)
+	require.NoError(t, err)
+	require.Equal(t, []string{lower}, recordIDs(items, func(v *vo.PublisherVersionVO) string { return v.RecordID }))
+	items, _, err = FindPublisherNameMatches(ctx, VersionReader{UserID: "Alice"}, name)
+	require.NoError(t, err)
+	require.Equal(t, []string{upper}, recordIDs(items, func(v *vo.PublisherVersionVO) string { return v.RecordID }))
+}
+
+func (s *PendingQueriesTestSuite) TestNameMatchKeepsPublishedRecordsWhenPendingOnesFillTheCap() {
+	t, ctx := s.T(), s.T().Context()
+	name := fmt.Sprintf("Crowded Press %d", os.Getpid())
+	live, err := AddPublisher(ctx, &vo.PublisherVO{Name: name, CreatedBy: "carol"})
+	require.NoError(t, err)
+	s.cleanup(publisherMetaCollection, publisherVersionCollection, *live)
+	for i := 0; i < maxNameMatches+2; i++ {
+		s.pendingPublisher(name, "alice")
+	}
+
+	items, truncated, err := FindPublisherNameMatches(ctx, VersionReader{UserID: "alice"}, name)
+	require.NoError(t, err)
+	require.Len(t, items, maxNameMatches)
+	require.True(t, truncated)
+	require.Contains(t, recordIDs(items, func(v *vo.PublisherVersionVO) string { return v.RecordID }), *live)
+}
+
+func (s *PendingQueriesTestSuite) TestNameMatchExcludesSoftDeletedPublishedRecords() {
+	t, ctx := s.T(), s.T().Context()
+	name := fmt.Sprintf("Gone Press %d", os.Getpid())
+	live, err := AddPublisher(ctx, &vo.PublisherVO{Name: name, CreatedBy: "carol"})
+	require.NoError(t, err)
+	s.cleanup(publisherMetaCollection, publisherVersionCollection, *live)
+	require.NoError(t, SoftDeletePublisher(ctx, *live, "admin"))
+
+	items, _, err := FindPublisherNameMatches(ctx, VersionReader{UserID: "alice"}, name)
+	require.NoError(t, err)
+	require.Empty(t, items)
+}
+
+func (s *PendingQueriesTestSuite) TestStudioPersonAndLicenseListsAndNameMatches() {
+	t, ctx := s.T(), s.T().Context()
+	name := fmt.Sprintf("Shared Name %d", os.Getpid())
+	studio, err := AddPendingStudio(ctx, &vo.StudioVO{Name: name}, "alice")
+	require.NoError(t, err)
+	s.cleanup(studioMetaCollection, studioVersionCollection, *studio)
+	person, err := AddPendingPerson(ctx, &vo.PersonVO{Name: name}, "alice")
+	require.NoError(t, err)
+	s.cleanup(personMetaCollection, personVersionCollection, *person)
+	license, err := AddPendingLicense(ctx, &vo.LicenseVO{Title: name}, "alice")
+	require.NoError(t, err)
+	s.cleanup(licenseMetaCollection, licenseVersionCollection, *license)
+	mine, other := VersionReader{UserID: "alice"}, VersionReader{UserID: "bob"}
+
+	studios, _, err := ListPendingStudios(ctx, mine, 0, 0)
+	require.NoError(t, err)
+	require.Contains(t, recordIDs(studios, func(v *vo.StudioVersionVO) string { return v.RecordID }), *studio)
+	persons, _, err := ListPendingPersons(ctx, mine, 0, 0)
+	require.NoError(t, err)
+	require.Contains(t, recordIDs(persons, func(v *vo.PersonVersionVO) string { return v.RecordID }), *person)
+	licenses, _, err := ListPendingLicenses(ctx, mine, 0, 0)
+	require.NoError(t, err)
+	require.Contains(t, recordIDs(licenses, func(v *vo.LicenseVersionVO) string { return v.RecordID }), *license)
+
+	sm, _, err := FindStudioNameMatches(ctx, mine, name)
+	require.NoError(t, err)
+	require.Len(t, sm, 1)
+	pm, _, err := FindPersonNameMatches(ctx, mine, name)
+	require.NoError(t, err)
+	require.Len(t, pm, 1)
+	lm, _, err := FindLicenseNameMatches(ctx, mine, name)
+	require.NoError(t, err)
+	require.Len(t, lm, 1)
+	sm, _, _ = FindStudioNameMatches(ctx, other, name)
+	pm, _, _ = FindPersonNameMatches(ctx, other, name)
+	lm, _, _ = FindLicenseNameMatches(ctx, other, name)
+	require.Empty(t, sm)
+	require.Empty(t, pm)
+	require.Empty(t, lm)
+}
+
+func (s *PendingQueriesTestSuite) TestReferenceLookupForStudioLicenseAndPersonCredits() {
+	t, ctx := s.T(), s.T().Context()
+	id, err := AddPendingVolume(ctx, &vo.VolumeVO{Title: "Refs"}, "alice", nil, nil)
+	require.NoError(t, err)
+	s.cleanup(volumeMetaCollection, volumeVersionCollection, *id)
+	_, err = database.Db.Collection(volumeVersionCollection).UpdateOne(ctx, bson.M{"record_id": *id}, bson.M{"$set": bson.M{
+		"studio_ids": []string{"st1"}, "license_ids": []string{"li1"},
+		"pending_credits": []bson.M{{"person_id": "pe1", "role": "author"}},
+	}})
+	require.NoError(t, err)
+
+	for kind, ref := range map[string]string{ReferenceStudio: "st1", ReferenceLicense: "li1", ReferencePerson: "pe1"} {
+		items, _, err := ListPendingVolumesReferencing(ctx, VersionReader{UserID: "alice"}, kind, ref, 0, 0)
+		require.NoError(t, err, kind)
+		require.Equal(t, []string{*id}, recordIDs(items, func(v *vo.VolumeVersionVO) string { return v.RecordID }), kind)
+		items, _, err = ListPendingVolumesReferencing(ctx, VersionReader{UserID: "bob"}, kind, ref, 0, 0)
+		require.NoError(t, err, kind)
+		require.Empty(t, items, kind)
+	}
+}
+
+func (s *PendingQueriesTestSuite) TestPagesRunOldestSubmissionFirstAndNegativeStartIsZero() {
+	t, ctx := s.T(), s.T().Context()
+	user := fmt.Sprintf("order-%d", os.Getpid())
+	first := s.pendingPublisher("First", user)
+	second := s.pendingPublisher("Second", user)
+
+	items, _, err := ListPendingPublishers(ctx, VersionReader{UserID: user}, -5, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{first, second}, recordIDs(items, func(v *vo.PublisherVersionVO) string { return v.RecordID }))
+}
+
+func (s *PendingQueriesTestSuite) TestPendingVolumeListRedactsLifecycleForNonReviewersAndKeepsOwnStagedAssets() {
+	t, ctx := s.T(), s.T().Context()
+	cover := "staged-cover"
+	id, err := AddPendingVolume(ctx, &vo.VolumeVO{Title: "Staged"}, "alice", &cover, nil)
+	require.NoError(t, err)
+	s.cleanup(volumeMetaCollection, volumeVersionCollection, *id)
+	_, err = database.Db.Collection(volumeVersionCollection).UpdateOne(ctx, bson.M{"record_id": *id},
+		bson.M{"$set": bson.M{"reviewed_by": "rev", "review_note": "fix the title"}})
+	require.NoError(t, err)
+
+	items, _, err := ListPendingVolumes(ctx, VersionReader{UserID: "alice"}, 0, 0)
+	require.NoError(t, err)
+	var own *vo.VolumeVersionVO
+	for _, v := range items {
+		if v.RecordID == *id {
+			own = v
+		}
+	}
+	require.NotNil(t, own)
+	require.Nil(t, own.ReviewedBy)
+	require.NotNil(t, own.StagedCoverAssetId)
+
+	items, _, err = ListPendingVolumes(ctx, VersionReader{UserID: "bob"}, 0, 0)
+	require.NoError(t, err)
+	for _, v := range items {
+		require.NotEqual(t, *id, v.RecordID)
+	}
+}
+
+func TestPageWindowClampsLimitAndStart(t *testing.T) {
+	start, limit := pageWindow(-1, 0)
+	require.Equal(t, int64(0), start)
+	require.Equal(t, defaultPendingPageSize, limit)
+	_, limit = pageWindow(0, 100000)
+	require.Equal(t, maxPendingPageSize, limit)
 }
 
 func TestPendingQueriesTestSuite(t *testing.T) {
