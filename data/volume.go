@@ -27,6 +27,9 @@ func AddVolume(c context.Context, volume *vo.VolumeVO) (*string, error) {
 	defer span.End()
 
 	version := volumeVOToVersionFields(volume)
+	if err := validateItems(version.Tags, version.Properties, nil, nil); err != nil {
+		return nil, err
+	}
 	if _, err := filterDeletedSystems(c, &version); err != nil {
 		return nil, err
 	}
@@ -109,6 +112,9 @@ func createVolumeVersion(c context.Context, id string, volume *vo.VolumeVO, stat
 
 	baseVersion := meta.CurrentVersion
 	newVersion := volumeVOToVersionFields(volume)
+	if err := validateAgainstCurrent(c, id, meta.CurrentVersion, &newVersion); err != nil {
+		return nil, err
+	}
 	if _, err := filterDeletedSystems(c, &newVersion); err != nil {
 		return nil, err
 	}

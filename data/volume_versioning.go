@@ -396,6 +396,10 @@ func AcceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		accepted = append(accepted, field)
 	}
 
+	if err := validateItems(derived.Tags, derived.Properties, current.Tags, current.Properties); err != nil {
+		return nil, nil, err
+	}
+
 	nextVersion, err := nextVolumeVersionNumber(c, id)
 	if err != nil {
 		return nil, nil, err
