@@ -1,0 +1,165 @@
+package data
+
+import (
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/sweetrpg/mongodb.go/database"
+	"go.mongodb.org/mongo-driver/bson"
+)
+
+func (s *FirstPublicationTestSuite) versionDocAt(typ firstPublicationType, id string, version int) bson.M {
+	var doc bson.M
+	err := database.Db.Collection(typ.versionCollection).FindOne(s.T().Context(), bson.M{"record_id": id, "version": version}).Decode(&doc)
+	require.NoError(s.T(), err)
+	return doc
+}
+
+func (s *FirstPublicationTestSuite) eachType(f func(typ firstPublicationType, id string)) {
+	for _, typ := range firstPublicationTypes() {
+		s.Run(typ.name, func() { f(typ, s.pending(typ)) })
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestReviewerReturnKeepsTheSlotAndTheNote() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		note := "needs a cover"
+		require.NoError(s.T(), ReturnSubmission(s.T().Context(), typ.name, id, 1, "rita", &note))
+		doc := s.versionDocAt(typ, id, 1)
+		assert.Equal(s.T(), "returned", doc["state"])
+		assert.Equal(s.T(), note, doc["review_note"])
+		assert.Equal(s.T(), int64(1), s.openCount(typ, "alice"))
+		assert.Error(s.T(), typ.accept(s.T().Context(), id, nil, "rita"), "a returned version can't be accepted")
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestPullBackReturnsAndKeepsTheSlot() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		require.NoError(s.T(), PullBackSubmission(s.T().Context(), typ.name, id, 1, "alice"))
+		assert.Equal(s.T(), "returned", s.versionDocAt(typ, id, 1)["state"])
+		assert.Equal(s.T(), int64(1), s.openCount(typ, "alice"))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestPullBackAndWithdrawHideSomeoneElsesVersion() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		assert.ErrorIs(s.T(), PullBackSubmission(s.T().Context(), typ.name, id, 1, "bob"), ErrVersionNotFound)
+		assert.ErrorIs(s.T(), WithdrawSubmission(s.T().Context(), typ.name, id, 1, "bob"), ErrVersionNotFound)
+		assert.ErrorIs(s.T(), WithdrawSubmission(s.T().Context(), typ.name, id, 1, ""), ErrVersionNotFound)
+		assert.Equal(s.T(), "submitted", s.versionDocAt(typ, id, 1)["state"])
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestTransitionsRefuseAClaimedVersion() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		s.claim(typ, id)
+		ctx := s.T().Context()
+		assert.ErrorIs(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"), ErrReviewInProgress)
+		assert.ErrorIs(s.T(), WithdrawSubmission(ctx, typ.name, id, 1, "alice"), ErrReviewInProgress)
+		assert.ErrorIs(s.T(), ReturnSubmission(ctx, typ.name, id, 1, "rita", nil), ErrReviewInProgress)
+		assert.Equal(s.T(), "submitted", s.versionDocAt(typ, id, 1)["state"])
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestWithdrawFreesTheSlotFromSubmittedOrReturned() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"))
+		require.NoError(s.T(), WithdrawSubmission(ctx, typ.name, id, 1, "alice"))
+		assert.Equal(s.T(), "withdrawn", s.versionDocAt(typ, id, 1)["state"])
+		assert.Equal(s.T(), int64(0), s.openCount(typ, "alice"))
+		assert.ErrorIs(s.T(), WithdrawSubmission(ctx, typ.name, id, 1, "alice"), ErrWrongState)
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestResubmitMakesANewSubmittedVersionWithTheSameSubmissionID() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		note := "fix it"
+		require.NoError(s.T(), ReturnSubmission(ctx, typ.name, id, 1, "rita", &note))
+		sid := s.versionDocAt(typ, id, 1)["submission_id"]
+
+		v, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", nil)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), 2, v)
+		second := s.versionDocAt(typ, id, 2)
+		assert.Equal(s.T(), "submitted", second["state"])
+		assert.Equal(s.T(), sid, second["submission_id"])
+		assert.Nil(s.T(), second["base_version"], "a never-published record stays base-less")
+		assert.Nil(s.T(), second["review_note"], "the comment stays on the earlier version")
+		first := s.versionDocAt(typ, id, 1)
+		assert.Equal(s.T(), "withdrawn", first["state"])
+		assert.Equal(s.T(), note, first["review_note"])
+		assert.Equal(s.T(), int64(1), s.openCount(typ, "alice"))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestResubmitAfterACrashBetweenItsTwoWritesAddsNoThirdVersion() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"))
+		// Crash after the new version was written, before the returned one was withdrawn.
+		doc := s.versionDocAt(typ, id, 1)
+		doc["_id"], doc["version"], doc["state"] = id+"-v2", int32(2), "submitted"
+		_, err := database.Db.Collection(typ.versionCollection).InsertOne(ctx, doc)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), int64(1), s.openCount(typ, "alice"))
+
+		v, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", nil)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), 2, v)
+		assert.Equal(s.T(), "withdrawn", s.versionDocAt(typ, id, 1)["state"])
+		n, err := database.Db.Collection(typ.versionCollection).CountDocuments(ctx, bson.M{"record_id": id})
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), int64(2), n)
+		assert.Equal(s.T(), int64(1), s.openCount(typ, "alice"))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestResubmitRefusals() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		_, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", nil)
+		assert.ErrorIs(s.T(), err, ErrWrongState, "still submitted")
+		require.NoError(s.T(), PullBackSubmission(ctx, typ.name, id, 1, "alice"))
+		_, err = ResubmitSubmission(ctx, typ.name, id, 1, "bob", nil)
+		assert.ErrorIs(s.T(), err, ErrVersionNotFound)
+		_, err = ResubmitSubmission(ctx, typ.name, id, 1, "alice", bson.M{"submitted_by": "bob"})
+		assert.Error(s.T(), err, "lifecycle fields can't be overridden")
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestAClosedNeverPublishedRecordKeepsItsMetaAndNotes() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		require.NoError(s.T(), reviewActions[typ.name].reject(ctx, id, "rita"))
+		_, err := ResubmitSubmission(ctx, typ.name, id, 1, "alice", nil)
+		assert.ErrorIs(s.T(), err, ErrWrongState, "only a returned version can be resubmitted")
+
+		assert.Equal(s.T(), int32(0), s.currentVersion(typ, id), "the meta stays, pointer 0")
+		found, err := typ.get(ctx, id)
+		require.NoError(s.T(), err)
+		assert.False(s.T(), found)
+		seen, err := typ.readVersion(ctx, id, VersionReader{UserID: "alice"})
+		require.NoError(s.T(), err)
+		assert.True(s.T(), seen, "the submitter still reads it")
+		assert.Equal(s.T(), int64(0), s.openCount(typ, "alice"))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestOnlyTheOwnerAndReviewersReadAReturnedVersion() {
+	s.eachType(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		require.NoError(s.T(), ReturnSubmission(ctx, typ.name, id, 1, "rita", nil))
+		for name, tc := range map[string]struct {
+			reader VersionReader
+			sees   bool
+		}{
+			"owner": {VersionReader{UserID: "alice"}, true}, "reviewer": {VersionReader{UserID: "rita", Reviewer: true}, true},
+			"other": {VersionReader{UserID: "bob"}, false}, "signedOut": {VersionReader{}, false},
+		} {
+			seen, err := typ.readVersion(ctx, id, tc.reader)
+			require.NoError(s.T(), err, name)
+			assert.Equal(s.T(), tc.sees, seen, name)
+		}
+	})
+}
