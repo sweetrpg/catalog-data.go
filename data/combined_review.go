@@ -282,7 +282,7 @@ func (p *CombinedPlan) Resolve(picks map[slotRef]int, modes map[string]RejectMod
 		}
 		res.Submissions = append(res.Submissions, sr)
 	}
-	if only := p.in.Submissions; len(only) == 1 && equalFieldSets(only[0].Base, p.in.Current) && equalFieldSets(only[0].Content, res.Result) {
+	if only := p.in.Submissions; len(only) == 1 && promotable(res.Submissions[0]) && equalFieldSets(only[0].Base, p.in.Current) && equalFieldSets(only[0].Content, res.Result) {
 		res.Promoted = p.in.Submissions[0].ID
 		res.Submissions[0].State = models.VersionStateLive
 	}
@@ -312,17 +312,29 @@ func (p *CombinedPlan) checkKnown(picks map[slotRef]int, modes map[string]Reject
 	return nil
 }
 
+// promotable: the submission changed something and every change applied.
+func promotable(sr SubmissionResult) bool {
+	for _, r := range sr.Records {
+		if r.Outcome != OutcomeApplied {
+			return false
+		}
+	}
+	return len(sr.Records) > 0
+}
+
 func equalFieldSets(a, b fieldSet) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for f, la := range a {
 		lb := b[f]
-		if lb == nil || len(la.keys) != len(lb.keys) {
+		// Order counts: a submission whose list order differs from the result isn't promoted
+		// as is, since going live would change the order of the live items.
+		if lb == nil || !reflect.DeepEqual(la.keys, lb.keys) {
 			return false
 		}
 		for k, v := range la.by {
-			if w, ok := lb.by[k]; !ok || !reflect.DeepEqual(v, w) {
+			if w, ok := lb.by[k]; !ok || !reflect.DeepEqual(normalize(v), normalize(w)) {
 				return false
 			}
 		}

@@ -146,6 +146,7 @@ func propertySlots(props []modelcore.Property, byItem bool) *slotList {
 // sameContent compares two slot contents. A property with no kind has the kind of the content it
 // is compared with, so a client that sends only name and value isn't proposing to clear it.
 func sameContent(a, b any) bool {
+	a, b = normalize(a), normalize(b)
 	if pa, ok := a.(modelcore.Property); ok {
 		if pb, ok := b.(modelcore.Property); ok {
 			if pa.Kind == "" {
@@ -226,4 +227,24 @@ func pairSystems(out fieldSet, v versionFields) {
 	titles, _ := v.get("system_titles").(map[string]string)
 	out["system_ids"] = valueSlot(SystemSelection{IDs: ids, Titles: titles})
 	delete(out, "system_titles")
+}
+
+// normalize makes an absent list or map and an empty one the same, so a field stored as nil and
+// one stored as empty don't read as a change.
+func normalize(v any) any {
+	switch x := v.(type) {
+	case []string:
+		if x == nil {
+			return []string{}
+		}
+	case SystemSelection:
+		if x.IDs == nil {
+			x.IDs = []string{}
+		}
+		if x.Titles == nil {
+			x.Titles = map[string]string{}
+		}
+		return x
+	}
+	return v
 }

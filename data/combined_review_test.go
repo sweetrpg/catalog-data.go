@@ -410,3 +410,37 @@ func TestCombinedAnOutcomeRecordHoldsNoOtherSubmissionsIdentity(t *testing.T) {
 		assert.NotContains(t, fmt.Sprintf("%+v", res.Submissions[0].Records), "sub-cee")
 	})
 }
+
+func TestCombinedASubmissionWithNoChangesIsReturnedNotPromoted(t *testing.T) {
+	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
+		live := reviewContent{notes: "same"}
+		plan := NewCombinedPlan(buildInput(read, live, edit{id: "B", base: live, want: live}))
+		res, err := plan.Resolve(nil, nil)
+		assert.ErrorIs(t, err, ErrModeRequired)
+		res, err = plan.Resolve(nil, map[string]RejectMode{"B": ModeReturn})
+		require.NoError(t, err)
+		assert.Equal(t, models.VersionStateReturned, res.Submissions[0].State)
+		assert.Empty(t, res.Promoted)
+	})
+}
+
+func TestCombinedNilAndEmptyListsAndSystemSelectionsAreTheSame(t *testing.T) {
+	assert.True(t, sameContent(SystemSelection{}, SystemSelection{IDs: []string{}, Titles: map[string]string{}}))
+	assert.True(t, sameContent([]string(nil), []string{}))
+	assert.False(t, sameContent(SystemSelection{IDs: []string{"a"}}, SystemSelection{}))
+}
+
+func TestCombinedAListOrderThatDiffersFromTheResultIsNotPromoted(t *testing.T) {
+	read := func(pubs []string) versionFields {
+		return volumeVersionFields(&models.VolumeVersion{PublisherIds: pubs}, nil)
+	}
+	live := read([]string{"a", "b"})
+	in, err := NewCombinedInput(live, []SubmissionVersions{{ID: "B", Base: live, Content: read([]string{"b", "a", "c"})}})
+	require.NoError(t, err)
+	plan := NewCombinedPlan(in)
+	res, err := plan.Resolve(map[slotRef]int{{"publisher_ids", "c"}: 0}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, res.Promoted)
+	assert.Equal(t, []any{true, true, true}, listOf(res, "publisher_ids"))
+	assert.Equal(t, []string{"a", "b", "c"}, res.Result["publisher_ids"].keys)
+}
