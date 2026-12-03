@@ -11,6 +11,7 @@ import (
 	"github.com/sweetrpg/catalog-objects.go/models"
 	"github.com/sweetrpg/mongodb.go/database"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 func (s *FirstPublicationTestSuite) liveRecord(typ firstPublicationType) string {
@@ -254,7 +255,9 @@ func (s *FirstPublicationTestSuite) TestAVersionNumberAnotherVersionTookStopsThe
 		// The derived version holds number 4; with no unique index another version lands on it.
 		other := s.versionDocAt(typ, id, 1)
 		other["_id"], other["version"], other["state"] = id+"-other", int32(4), "withdrawn"
-		_, err = database.Db.Collection(typ.versionCollection).InsertOne(ctx, other)
+		if _, err = database.Db.Collection(typ.versionCollection).InsertOne(ctx, other); mongo.IsDuplicateKeyError(err) {
+			return // the unique (record_id, version) index already holds the number
+		}
 		require.NoError(s.T(), err)
 
 		_, err = ResumeCombinedReview(ctx, typ.name, id)
@@ -316,4 +319,25 @@ func (s *FirstPublicationTestSuite) TestAChangeInTheCreditsMakesTheReviewStale()
 	assert.ErrorIs(s.T(), err, ErrStaleReview)
 	assert.Equal(s.T(), int64(0), s.planCount(id))
 	assert.Equal(s.T(), int64(3), s.docCount(typ, id), "no derived version was left behind")
+}
+
+func (s *FirstPublicationTestSuite) TestAResumeBeforeTheCommitRefusesASubmissionThatLeftReview() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		s.twoEdits(typ, id)
+		s.crashAt("planned")
+		_, err := ApplyCombinedReview(ctx, typ.name, id, s.reviewRequest(1, 2, 3))
+		require.ErrorIs(s.T(), err, errCrash)
+		// Nothing is claimed yet, so cora can still withdraw.
+		require.NoError(s.T(), WithdrawSubmission(ctx, typ.name, id, 3, "cora"))
+
+		_, err = ResumeCombinedReview(ctx, typ.name, id)
+		assert.ErrorIs(s.T(), err, ErrStaleReview)
+		assert.Equal(s.T(), int32(1), s.currentVersion(typ, id))
+		assert.Equal(s.T(), "withdrawn", s.versionDocAt(typ, id, 3)["state"], "her content isn't published")
+		assert.Equal(s.T(), "submitted", s.versionDocAt(typ, id, 2)["state"])
+		assert.Nil(s.T(), s.versionDocAt(typ, id, 2)["claim"])
+		assert.Equal(s.T(), int64(3), s.docCount(typ, id), "the derived version is gone")
+		assert.Equal(s.T(), int64(0), s.planCount(id))
+	})
 }

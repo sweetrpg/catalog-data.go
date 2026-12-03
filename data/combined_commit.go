@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sweetrpg/catalog-objects.go/models"
@@ -13,6 +14,7 @@ import (
 	"github.com/sweetrpg/mongodb.go/database"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // storedPlan turns a resolution into the plan document: the derived version (or the promoted
@@ -50,6 +52,8 @@ func storedPlan(c context.Context, ct combinedType, entityType, recordID string,
 // holdDerived inserts the derived version, archived, before the plan is stored, so its number is
 // held: a number is taken with the insert, retrying if another version has it. Until the pointer
 // moves it is an archived version with no submitter, and only its content reveals what is coming.
+// A crash between this insert and the plan's leaves such a version with no plan; it is harmless (a
+// later review takes the next number) and can be deleted by its "-d" ID suffix.
 func holdDerived(c context.Context, ct combinedType, plan *combinedPlanDoc, res *Resolution, cp *CombinedPlan, volume bool) error {
 	coll := database.Db.Collection(ct.versionCollection)
 	for range 3 {
@@ -67,13 +71,36 @@ func holdDerived(c context.Context, ct combinedType, plan *combinedPlanDoc, res 
 			}
 			return err
 		}
-		taken, err := versionTaken(c, coll, plan.RecordID, next, plan.ID+"-d")
+		taken, err := numberTaken(c, coll, plan.RecordID, next, plan.ID+"-d")
 		if !taken || err != nil {
 			return err
 		}
 		dropDerived(c, ct, plan)
 	}
 	return ErrConcurrentAccept
+}
+
+// numberTaken reports whether a version that must be respected holds number v. Another review's
+// held derived version with a larger ID doesn't count: of two reviews that picked one number, the
+// one with the smaller ID keeps it and the other backs off, so they can't both give way.
+func numberTaken(c context.Context, coll *mongo.Collection, recordID string, v int, myID string) (bool, error) {
+	cur, err := coll.Find(c, bson.D{{Key: "record_id", Value: recordID}, {Key: "version", Value: v},
+		{Key: "_id", Value: bson.D{{Key: "$ne", Value: myID}}}}, options.Find().SetProjection(bson.D{{Key: "_id", Value: 1}}))
+	if err != nil {
+		return false, err
+	}
+	var others []struct {
+		ID string `bson:"_id"`
+	}
+	if err := cur.All(c, &others); err != nil {
+		return false, err
+	}
+	for _, o := range others {
+		if !(strings.HasSuffix(o.ID, "-d") && o.ID > myID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func dropDerived(c context.Context, ct combinedType, plan *combinedPlanDoc) {
@@ -254,7 +281,7 @@ func commitPlan(c context.Context, ct combinedType, plan *combinedPlanDoc) error
 		return nil
 	}
 	if plan.Derived != nil {
-		taken, err := versionTaken(c, database.Db.Collection(ct.versionCollection), plan.RecordID, plan.To, plan.ID+"-d")
+		taken, err := numberTaken(c, database.Db.Collection(ct.versionCollection), plan.RecordID, plan.To, plan.ID+"-d")
 		if err != nil {
 			return err
 		}
@@ -280,10 +307,9 @@ func publishOnPointer(c context.Context, ct combinedType, versions *mongo.Collec
 	if err != nil {
 		return err
 	}
-	if meta.Current != plan.To {
-		return nil
-	}
-	if plan.Derived != nil {
+	// The old version is archived whatever happened since; the new one goes live only if the
+	// pointer is still on it, or it would be live without being current.
+	if meta.Current == plan.To && plan.Derived != nil {
 		if err := setPlanVersionState(c, versions, plan, plan.To, models.VersionStateLive, now); err != nil {
 			return err
 		}
@@ -346,7 +372,20 @@ func ResumeCombinedReview(c context.Context, entityType, recordID string) (*Comb
 		cancelCombined(c, ct, plan)
 		return nil, ErrNoCombinedPlan
 	}
-	reclaim(c, ct, plan)
+	moved, err := planMoved(c, ct, plan)
+	if err != nil {
+		return nil, err
+	}
+	if moved || plan.Committing {
+		reclaim(c, ct, plan)
+		return finishCombinedReview(c, ct, plan)
+	}
+	// Before the commit every submission must still be in review: one withdrawn or pulled back
+	// since the plan was stored would otherwise have its changes published.
+	if err := claimVersionsWith(c, ct.versionCollection, plan.submittedRefs(), plan.Reviewer, plan.ClaimToken); err != nil {
+		cancelCombined(c, ct, plan)
+		return nil, claimError(err)
+	}
 	return finishCombinedReview(c, ct, plan)
 }
 
