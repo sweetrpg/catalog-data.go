@@ -96,7 +96,7 @@ func numberTaken(c context.Context, coll *mongo.Collection, recordID string, v i
 		return false, err
 	}
 	for _, o := range others {
-		if !(strings.HasSuffix(o.ID, "-d") && o.ID > myID) {
+		if !strings.HasSuffix(o.ID, "-d") || o.ID <= myID {
 			return true, nil
 		}
 	}
