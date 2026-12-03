@@ -415,9 +415,9 @@ func TestCombinedASubmissionWithNoChangesIsReturnedNotPromoted(t *testing.T) {
 	eachReviewType(t, func(t *testing.T, read func(reviewContent) versionFields) {
 		live := reviewContent{notes: "same"}
 		plan := NewCombinedPlan(buildInput(read, live, edit{id: "B", base: live, want: live}))
-		res, err := plan.Resolve(nil, nil)
+		_, err := plan.Resolve(nil, nil)
 		assert.ErrorIs(t, err, ErrModeRequired)
-		res, err = plan.Resolve(nil, map[string]RejectMode{"B": ModeReturn})
+		res, err := plan.Resolve(nil, map[string]RejectMode{"B": ModeReturn})
 		require.NoError(t, err)
 		assert.Equal(t, models.VersionStateReturned, res.Submissions[0].State)
 		assert.Empty(t, res.Promoted)
