@@ -152,6 +152,10 @@ func WithinSlotLimit(c context.Context, entityType, userID string, limit int, su
 // taken again after the lease. A retry after a crash between the submission and ReleaseDraft
 // within the lease gets ErrDraftInvalid, so the caller finds the existing submission by its slot
 // ID (the reservation's SlotID) instead of retrying.
+//
+// The lease bounds the submit: if the submit stalls past it before its insert, another claim can
+// start and two submissions can share the slot. The caller's submit timeout must be well under
+// draftClaimLease (a few seconds against two minutes).
 func ContextForDraft(c context.Context, entityType, userID, reservationID string) (context.Context, string, error) {
 	token := primitive.NewObjectID().Hex()
 	now := time.Now()

@@ -44,11 +44,21 @@ func (r VersionRef) filter() bson.D {
 // conditionally, for concurrent edits of one record, belong to the combined review (task 1.7c).
 func claimVersions(c context.Context, collection string, refs []VersionRef, by string) (string, error) {
 	token := primitive.NewObjectID().Hex()
+	return token, claimVersionsWith(c, collection, refs, by, token)
+}
+
+// claimVersionsWith is claimVersions with the token chosen by the caller, so it can be stored
+// before the claims are taken and a crash can't lose it.
+func claimVersionsWith(c context.Context, collection string, refs []VersionRef, by, token string) error {
 	claim := bson.D{{Key: "by", Value: by}, {Key: "token", Value: token}, {Key: "at", Value: time.Now()}}
 	for i, ref := range refs {
+		// A claim already held under this token is ours, from a repeat or a resume.
 		filter := append(ref.filter(),
 			bson.E{Key: "state", Value: string(models.VersionStateSubmitted)},
-			bson.E{Key: "claim", Value: bson.D{{Key: "$exists", Value: false}}})
+			bson.E{Key: "$or", Value: bson.A{
+				bson.D{{Key: "claim", Value: bson.D{{Key: "$exists", Value: false}}}},
+				bson.D{{Key: "claim.token", Value: token}},
+			}})
 		res, err := database.Db.Collection(collection).UpdateOne(c, filter, bson.D{{Key: "$set", Value: bson.D{{Key: "claim", Value: claim}}}})
 		if err == nil && res.MatchedCount == 1 {
 			continue
@@ -61,11 +71,11 @@ func claimVersions(c context.Context, collection string, refs []VersionRef, by s
 		}
 		releaseClaims(context.WithoutCancel(c), collection, rollback, token)
 		if err != nil {
-			return "", err
+			return err
 		}
-		return "", claimRefusal(c, collection, ref)
+		return claimRefusal(c, collection, ref)
 	}
-	return token, nil
+	return nil
 }
 
 // claimRefusal says why a claim didn't match.
