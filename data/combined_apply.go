@@ -93,6 +93,9 @@ type CombinedRequest struct {
 	ExpectedCurrent   int
 	ExpectedSubmitted []int
 	Picks             []Pick
+	// ExpectedCredits are the volume's credits the reviewer saw; credits aren't versioned, so a
+	// change in them makes the review stale. Required for volumes.
+	ExpectedCredits *[]models.Credit
 	// Modes and Notes are per submitted version number.
 	Modes map[int]RejectMode
 	Notes map[int]*string
@@ -136,9 +139,12 @@ type combinedPlanDoc struct {
 	Derived    bson.M       `bson:"derived,omitempty"`
 	Closings   []closingDoc `bson:"closings"`
 	ClaimToken string       `bson:"claim_token"`
-	// Committed is set once the pointer has moved: from then on the review can only be completed.
-	Committed bool      `bson:"committed"`
-	CreatedAt time.Time `bson:"created_at"`
+	// Committing and Cancelled fence a cancel against a finishing review: each is set only if the
+	// other isn't, so exactly one wins. Once Committing is set the review can't be cancelled,
+	// only completed or, if it lost the pointer race, undone.
+	Committing bool      `bson:"committing"`
+	Cancelled  bool      `bson:"cancelled"`
+	CreatedAt  time.Time `bson:"created_at"`
 }
 
 // EnsureCombinedReviewIndexes creates the unique (type, record) index that makes a plan the
@@ -164,7 +170,11 @@ func ApplyCombinedReview(c context.Context, entityType, recordID string, req Com
 	if err != nil {
 		return nil, err
 	}
+	// The token is stored with the plan before any claim is taken, so a crash can't lose it and
+	// cancel can always release the claims.
+	plan.ClaimToken = primitive.NewObjectID().Hex()
 	if _, err := database.Db.Collection(combinedPlanCollection).InsertOne(c, plan); err != nil {
+		dropDerived(c, ct, plan)
 		if mongo.IsDuplicateKeyError(err) {
 			return nil, fmt.Errorf("%s %s: %w", entityType, recordID, ErrReviewInProgress)
 		}
@@ -173,15 +183,9 @@ func ApplyCombinedReview(c context.Context, entityType, recordID string, req Com
 	if err := combinedStepHook("planned"); err != nil {
 		return nil, err
 	}
-	token, err := claimVersions(c, ct.versionCollection, plan.submittedRefs(), req.Reviewer)
-	if err != nil {
-		dropPlan(c, plan.ID)
+	if err := claimVersionsWith(c, ct.versionCollection, plan.submittedRefs(), req.Reviewer, plan.ClaimToken); err != nil {
+		cancelCombined(c, ct, plan)
 		return nil, claimError(err)
-	}
-	plan.ClaimToken = token
-	if _, err := database.Db.Collection(combinedPlanCollection).UpdateOne(c, bson.D{{Key: "_id", Value: plan.ID}},
-		bson.D{{Key: "$set", Value: bson.D{{Key: "claim_token", Value: token}}}}); err != nil {
-		return nil, err
 	}
 	return finishCombinedReview(c, ct, plan)
 }
@@ -214,8 +218,11 @@ func (p *combinedPlanDoc) submittedRefs() []VersionRef {
 // buildCombinedPlan reads the record, checks the request against it, resolves the decision, and
 // returns the plan to store. It writes nothing.
 func buildCombinedPlan(c context.Context, ct combinedType, entityType, recordID string, req CombinedRequest) (*combinedPlanDoc, error) {
-	if entityType == "volume" && req.CurrentCredits == nil {
+	if entityType == "volume" && (req.CurrentCredits == nil || req.ExpectedCredits == nil) {
 		return nil, ErrCurrentCreditsRequired
+	}
+	if entityType == "volume" && !sameCredits(*req.CurrentCredits, *req.ExpectedCredits) {
+		return nil, ErrStaleReview
 	}
 	var meta struct {
 		Current int `bson:"current_version"`
@@ -252,6 +259,20 @@ func buildCombinedPlan(c context.Context, ct combinedType, entityType, recordID 
 		return nil, err
 	}
 	return storedPlan(c, ct, entityType, recordID, meta.Current, versions, res, cp, req)
+}
+
+// sameCredits compares two credit lists as sets.
+func sameCredits(a, b []models.Credit) bool {
+	key := func(c models.Credit) string { return creditKey(c) }
+	sorted := func(l []models.Credit) []string {
+		out := make([]string, len(l))
+		for i, c := range l {
+			out[i] = key(c)
+		}
+		slices.Sort(out)
+		return out
+	}
+	return slices.Equal(sorted(a), sorted(b))
 }
 
 func sortedCopy(v []int) []int {

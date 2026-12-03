@@ -47,7 +47,7 @@ func (s *FirstPublicationTestSuite) twoEdits(typ firstPublicationType, id string
 
 func (s *FirstPublicationTestSuite) reviewRequest(current int, submitted ...int) CombinedRequest {
 	return CombinedRequest{Reviewer: "rita", ExpectedCurrent: current, ExpectedSubmitted: submitted,
-		Picks: []Pick{{Field: "notes", Option: 0}}, Modes: map[int]RejectMode{}, CurrentCredits: &[]models.Credit{}}
+		Picks: []Pick{{Field: "notes", Option: 0}}, Modes: map[int]RejectMode{}, CurrentCredits: &[]models.Credit{}, ExpectedCredits: &[]models.Credit{}}
 }
 
 func (s *FirstPublicationTestSuite) planCount(id string) int64 {
@@ -242,4 +242,78 @@ func (s *FirstPublicationTestSuite) eachTypeLive(f func(typ firstPublicationType
 	for _, typ := range firstPublicationTypes() {
 		s.Run(typ.name, func() { f(typ, s.liveRecord(typ)) })
 	}
+}
+
+func (s *FirstPublicationTestSuite) TestAVersionNumberAnotherVersionTookStopsTheReviewBeforeThePointerMoves() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		s.twoEdits(typ, id)
+		s.crashAt("planned")
+		_, err := ApplyCombinedReview(ctx, typ.name, id, s.reviewRequest(1, 2, 3))
+		require.ErrorIs(s.T(), err, errCrash)
+		// The derived version holds number 4; with no unique index another version lands on it.
+		other := s.versionDocAt(typ, id, 1)
+		other["_id"], other["version"], other["state"] = id+"-other", int32(4), "withdrawn"
+		_, err = database.Db.Collection(typ.versionCollection).InsertOne(ctx, other)
+		require.NoError(s.T(), err)
+
+		_, err = ResumeCombinedReview(ctx, typ.name, id)
+		assert.ErrorIs(s.T(), err, ErrConcurrentAccept)
+		assert.Equal(s.T(), int32(1), s.currentVersion(typ, id), "the pointer never moved")
+		assert.Equal(s.T(), "submitted", s.versionDocAt(typ, id, 2)["state"])
+		assert.Equal(s.T(), int64(4), s.docCount(typ, id), "only the other version is at 4")
+		assert.Equal(s.T(), int64(0), s.planCount(id))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestACancelAndAResumeRacingLeaveOneConsistentRecord() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		s.twoEdits(typ, id)
+		s.crashAt("written")
+		_, err := ApplyCombinedReview(ctx, typ.name, id, s.reviewRequest(1, 2, 3))
+		require.ErrorIs(s.T(), err, errCrash)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = CancelCombinedReview(ctx, typ.name, id) }()
+		go func() { defer wg.Done(); _, _ = ResumeCombinedReview(ctx, typ.name, id) }()
+		wg.Wait()
+
+		current := int(s.currentVersion(typ, id))
+		assert.Contains(s.T(), []int{1, 4}, current)
+		assert.Equal(s.T(), "live", s.versionDocAt(typ, id, current)["state"], "the pointer names a live version")
+		assert.Equal(s.T(), int64(0), s.planCount(id))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestTheClaimTokenIsStoredWithThePlanBeforeAnyClaim() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		s.twoEdits(typ, id)
+		s.crashAt("planned")
+		_, err := ApplyCombinedReview(ctx, typ.name, id, s.reviewRequest(1, 2, 3))
+		require.ErrorIs(s.T(), err, errCrash)
+		var plan combinedPlanDoc
+		require.NoError(s.T(), database.Db.Collection(combinedPlanCollection).FindOne(ctx, bson.M{"record_id": id}).Decode(&plan))
+		assert.NotEmpty(s.T(), plan.ClaimToken)
+		assert.Nil(s.T(), s.versionDocAt(typ, id, 2)["claim"], "the crash came before the claims")
+
+		res, err := ResumeCombinedReview(ctx, typ.name, id)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), 4, res.Version)
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestAChangeInTheCreditsMakesTheReviewStale() {
+	typ := firstPublicationTypes()[len(firstPublicationTypes())-1]
+	require.Equal(s.T(), "volume", typ.name)
+	id := s.liveRecord(typ)
+	s.twoEdits(typ, id)
+	req := s.reviewRequest(1, 2, 3)
+	req.CurrentCredits = &[]models.Credit{{PersonID: "p1", Role: "author"}}
+	_, err := ApplyCombinedReview(s.T().Context(), typ.name, id, req)
+	assert.ErrorIs(s.T(), err, ErrStaleReview)
+	assert.Equal(s.T(), int64(0), s.planCount(id))
+	assert.Equal(s.T(), int64(3), s.docCount(typ, id), "no derived version was left behind")
 }

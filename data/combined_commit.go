@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -23,12 +24,7 @@ func storedPlan(c context.Context, ct combinedType, entityType, recordID string,
 		v, _ := strconv.Atoi(res.Promoted)
 		plan.Promoted, plan.To = &v, v
 	case res.ChangesCurrent:
-		next, err := nextVersionInCollection(c, database.Db.Collection(ct.versionCollection), recordID)
-		if err != nil {
-			return nil, err
-		}
-		plan.To = next
-		if plan.Derived, err = derivedDoc(c, ct, plan, res, cp, entityType == "volume"); err != nil {
+		if err := holdDerived(c, ct, plan, res, cp, entityType == "volume"); err != nil {
 			return nil, err
 		}
 	}
@@ -51,6 +47,42 @@ func storedPlan(c context.Context, ct combinedType, entityType, recordID string,
 	return plan, nil
 }
 
+// holdDerived inserts the derived version, archived, before the plan is stored, so its number is
+// held: a number is taken with the insert, retrying if another version has it. Until the pointer
+// moves it is an archived version with no submitter, and only its content reveals what is coming.
+func holdDerived(c context.Context, ct combinedType, plan *combinedPlanDoc, res *Resolution, cp *CombinedPlan, volume bool) error {
+	coll := database.Db.Collection(ct.versionCollection)
+	for range 3 {
+		next, err := nextVersionInCollection(c, coll, plan.RecordID)
+		if err != nil {
+			return err
+		}
+		plan.To = next
+		if plan.Derived, err = derivedDoc(c, ct, plan, res, cp, volume); err != nil {
+			return err
+		}
+		if _, err := coll.InsertOne(c, plan.Derived); err != nil {
+			if mongo.IsDuplicateKeyError(err) {
+				continue
+			}
+			return err
+		}
+		taken, err := versionTaken(c, coll, plan.RecordID, next, plan.ID+"-d")
+		if !taken || err != nil {
+			return err
+		}
+		dropDerived(c, ct, plan)
+	}
+	return ErrConcurrentAccept
+}
+
+func dropDerived(c context.Context, ct combinedType, plan *combinedPlanDoc) {
+	if plan.Derived != nil {
+		_, _ = database.Db.Collection(ct.versionCollection).DeleteOne(context.WithoutCancel(c),
+			bson.D{{Key: "_id", Value: plan.ID + "-d"}, {Key: "state", Value: string(models.VersionStateArchived)}})
+	}
+}
+
 // derivedDoc is the version a review publishes when no single submission is the result: the
 // current version with the changed fields replaced, and no submitter, since it may combine several.
 func derivedDoc(c context.Context, ct combinedType, plan *combinedPlanDoc, res *Resolution, cp *CombinedPlan, volume bool) (bson.M, error) {
@@ -71,7 +103,7 @@ func derivedDoc(c context.Context, ct combinedType, plan *combinedPlanDoc, res *
 	}
 	now := time.Now()
 	for _, k := range []string{"review_note", "resulting_version", "claim", "accept_record", "submission_id", "resubmitted_from", "resubmitted_to",
-		"staged_cover_asset_id", "staged_sample_asset_ids", "staged_cover_digest", "staged_sample_digests"} {
+		"outcome", "staged_cover_asset_id", "staged_sample_asset_ids", "staged_cover_digest", "staged_sample_digests"} {
 		delete(raw, k)
 	}
 	raw["_id"], raw["version"], raw["state"] = plan.ID+"-d", plan.To, string(models.VersionStateArchived)
@@ -112,62 +144,77 @@ func sameList(a, b *slotList) bool {
 	return equalFieldSets(fieldSet{"f": a}, fieldSet{"f": b})
 }
 
-// moveMetaPointer moves a record's current-version pointer from one version to another, only if
-// it is still on from. It does nothing if the pointer is already on to, so a resumed review agrees.
-func moveMetaPointer(c context.Context, metaCollection, id string, from, to int, by string) error {
-	res, err := database.Db.Collection(metaCollection).UpdateOne(c,
-		bson.D{{Key: "_id", Value: id}, {Key: "current_version", Value: from}},
-		bson.D{{Key: "$set", Value: bson.D{{Key: "current_version", Value: to}, {Key: "updated_at", Value: time.Now()}, {Key: "updated_by", Value: by}}}})
+// pointerState is what a record's meta says: the current version, and the plans whose pointer move
+// it took. A plan ID is recorded in the same write that moves the pointer, so "did this review
+// commit" has an exact answer, whatever else changed the record since.
+type pointerState struct {
+	Current int      `bson:"current_version"`
+	Plans   []string `bson:"combined_plans"`
+}
+
+func readPointer(c context.Context, ct combinedType, recordID string) (pointerState, error) {
+	var st pointerState
+	err := database.Db.Collection(ct.metaCollection).FindOne(c, bson.D{{Key: "_id", Value: recordID}}).Decode(&st)
+	return st, err
+}
+
+// moveMetaPointer moves the pointer from one version to another, only if it is still on from, and
+// records the plan in the same write. If the plan's move already happened (a resume) it does
+// nothing. A pointer anywhere else is ErrConcurrentAccept.
+func moveMetaPointer(c context.Context, ct combinedType, plan *combinedPlanDoc) error {
+	res, err := database.Db.Collection(ct.metaCollection).UpdateOne(c,
+		bson.D{{Key: "_id", Value: plan.RecordID}, {Key: "current_version", Value: plan.From}},
+		bson.D{
+			{Key: "$set", Value: bson.D{{Key: "current_version", Value: plan.To}, {Key: "updated_at", Value: time.Now()}, {Key: "updated_by", Value: plan.Reviewer}}},
+			{Key: "$push", Value: bson.D{{Key: "combined_plans", Value: bson.D{{Key: "$each", Value: bson.A{plan.ID}}, {Key: "$slice", Value: -50}}}}},
+		})
 	if err != nil || res.MatchedCount == 1 {
 		return err
 	}
-	var meta struct {
-		Current int `bson:"current_version"`
-	}
-	if err := database.Db.Collection(metaCollection).FindOne(c, bson.D{{Key: "_id", Value: id}}).Decode(&meta); err != nil {
+	if moved, err := planMoved(c, ct, plan); err != nil || moved {
 		return err
-	}
-	if meta.Current == to {
-		return nil
 	}
 	return ErrConcurrentAccept
 }
 
+func planMoved(c context.Context, ct combinedType, plan *combinedPlanDoc) (bool, error) {
+	st, err := readPointer(c, ct, plan.RecordID)
+	return slices.Contains(st.Plans, plan.ID), err
+}
+
+// fencePlan marks the plan committing, unless a cancel got there first. Exactly one of a cancel and
+// a commit wins, so a cancel can't delete the version a finishing review just made current.
+func fencePlan(c context.Context, plan *combinedPlanDoc) (bool, error) {
+	res, err := database.Db.Collection(combinedPlanCollection).UpdateOne(c,
+		bson.D{{Key: "_id", Value: plan.ID}, {Key: "cancelled", Value: bson.D{{Key: "$ne", Value: true}}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "committing", Value: true}}}})
+	return err == nil && res.MatchedCount == 1, err
+}
+
 // finishCombinedReview runs the writes of a stored plan. Every step is safe to repeat. The pointer
-// move is the commit point: a loser of that race (ErrConcurrentAccept) undoes what it wrote.
+// move is the commit point, fenced against a cancel; a review that loses the pointer race
+// (ErrConcurrentAccept) undoes what it wrote.
+//
+// A promoted submission is set live before the pointer moves, as the single-version accept does,
+// so a reader may briefly see two live versions and none is ever missing.
 func finishCombinedReview(c context.Context, ct combinedType, plan *combinedPlanDoc) (*CombinedResult, error) {
 	versions := database.Db.Collection(ct.versionCollection)
 	now := time.Now()
-	switch {
-	case plan.Promoted != nil:
+	if plan.Promoted != nil {
 		if err := setPlanVersionState(c, versions, plan, *plan.Promoted, models.VersionStateLive, now); err != nil {
-			return nil, err
-		}
-	case plan.Derived != nil:
-		if _, err := versions.InsertOne(c, plan.Derived); err != nil && !mongo.IsDuplicateKeyError(err) {
 			return nil, err
 		}
 	}
 	if err := combinedStepHook("written"); err != nil {
 		return nil, err
 	}
+	if err := commitPlan(c, ct, plan); err != nil {
+		return nil, err
+	}
+	if err := combinedStepHook("moved"); err != nil {
+		return nil, err
+	}
 	if plan.To != plan.From {
-		if !plan.Committed {
-			if err := moveMetaPointer(c, ct.metaCollection, plan.RecordID, plan.From, plan.To, plan.Reviewer); err != nil {
-				if errors.Is(err, ErrConcurrentAccept) {
-					cancelCombined(c, ct, plan)
-				}
-				return nil, err
-			}
-			if _, err := database.Db.Collection(combinedPlanCollection).UpdateOne(c, bson.D{{Key: "_id", Value: plan.ID}},
-				bson.D{{Key: "$set", Value: bson.D{{Key: "committed", Value: true}}}}); err != nil {
-				return nil, err
-			}
-			plan.Committed = true
-		}
-		if err := combinedStepHook("moved"); err != nil {
-			return nil, err
-		}
 		if err := publishOnPointer(c, ct, versions, plan, now); err != nil {
 			return nil, err
 		}
@@ -189,14 +236,48 @@ func finishCombinedReview(c context.Context, ct combinedType, plan *combinedPlan
 	return result, nil
 }
 
+// commitPlan fences the plan against a cancel and moves the pointer. A plan that was cancelled, or
+// whose version number another version took, is undone.
+func commitPlan(c context.Context, ct combinedType, plan *combinedPlanDoc) error {
+	if moved, err := planMoved(c, ct, plan); err != nil || moved {
+		return err
+	}
+	won, err := fencePlan(c, plan)
+	if err != nil {
+		return err
+	}
+	if !won {
+		cancelCombined(c, ct, plan)
+		return fmt.Errorf("%s %s: %w", plan.Type, plan.RecordID, ErrNoCombinedPlan)
+	}
+	if plan.To == plan.From {
+		return nil
+	}
+	if plan.Derived != nil {
+		taken, err := versionTaken(c, database.Db.Collection(ct.versionCollection), plan.RecordID, plan.To, plan.ID+"-d")
+		if err != nil {
+			return err
+		}
+		if taken {
+			cancelCombined(c, ct, plan)
+			return ErrConcurrentAccept
+		}
+	}
+	if err := moveMetaPointer(c, ct, plan); err != nil {
+		if errors.Is(err, ErrConcurrentAccept) {
+			cancelCombined(c, ct, plan)
+		}
+		return err
+	}
+	return nil
+}
+
 // publishOnPointer makes the new version live and archives the old one, if the pointer is still on
 // the new version. If another change moved it on after this review committed, those two versions
 // are already in their final states, and the derived version stays as it is.
 func publishOnPointer(c context.Context, ct combinedType, versions *mongo.Collection, plan *combinedPlanDoc, now time.Time) error {
-	var meta struct {
-		Current int `bson:"current_version"`
-	}
-	if err := database.Db.Collection(ct.metaCollection).FindOne(c, bson.D{{Key: "_id", Value: plan.RecordID}}).Decode(&meta); err != nil {
+	meta, err := readPointer(c, ct, plan.RecordID)
+	if err != nil {
 		return err
 	}
 	if meta.Current != plan.To {
@@ -252,40 +333,55 @@ func findPlan(c context.Context, entityType, recordID string) (*combinedPlanDoc,
 	return &plan, ct, err
 }
 
-// ResumeCombinedReview finishes a review a crash interrupted, for any reviewer. It re-claims the
-// submissions if the crash came before that, and repeats every step. If another change moved the
-// record's current version meanwhile it returns ErrConcurrentAccept after undoing the plan.
+// ResumeCombinedReview finishes a review a crash interrupted, for any reviewer. It takes the
+// claims again, since a crash may have come before them, and repeats every step. A review that was
+// cancelled is undone, and one that lost the pointer race meanwhile returns ErrConcurrentAccept
+// after undoing the plan.
 func ResumeCombinedReview(c context.Context, entityType, recordID string) (*CombinedResult, error) {
 	plan, ct, err := findPlan(c, entityType, recordID)
 	if err != nil {
 		return nil, err
 	}
-	if plan.ClaimToken == "" {
-		token, err := claimVersions(c, ct.versionCollection, plan.submittedRefs(), plan.Reviewer)
-		if err != nil && !errors.Is(err, ErrReviewInProgress) {
-			return nil, claimError(err)
-		}
-		plan.ClaimToken = token
-		_, _ = database.Db.Collection(combinedPlanCollection).UpdateOne(c, bson.D{{Key: "_id", Value: plan.ID}},
-			bson.D{{Key: "$set", Value: bson.D{{Key: "claim_token", Value: token}}}})
+	if plan.Cancelled {
+		cancelCombined(c, ct, plan)
+		return nil, ErrNoCombinedPlan
 	}
+	reclaim(c, ct, plan)
 	return finishCombinedReview(c, ct, plan)
 }
 
-// CancelCombinedReview abandons a review that hasn't published. Once the pointer has moved the
-// review can only be completed (ErrWrongState).
+// reclaim takes the claims of the plan's still-submitted versions under its stored token. A
+// version someone else claimed, or that is already closed, is left as it is.
+func reclaim(c context.Context, ct combinedType, plan *combinedPlanDoc) {
+	claim := bson.D{{Key: "by", Value: plan.Reviewer}, {Key: "token", Value: plan.ClaimToken}, {Key: "at", Value: time.Now()}}
+	for _, ref := range plan.submittedRefs() {
+		_, _ = database.Db.Collection(ct.versionCollection).UpdateOne(c, append(ref.filter(),
+			bson.E{Key: "state", Value: string(models.VersionStateSubmitted)},
+			bson.E{Key: "$or", Value: bson.A{
+				bson.D{{Key: "claim", Value: bson.D{{Key: "$exists", Value: false}}}},
+				bson.D{{Key: "claim.token", Value: plan.ClaimToken}},
+			}}), bson.D{{Key: "$set", Value: bson.D{{Key: "claim", Value: claim}}}})
+	}
+}
+
+// CancelCombinedReview abandons a review that hasn't committed. It and the review's commit are
+// fenced on the plan, so exactly one wins: once the review is committing it can only be completed
+// (ErrWrongState).
 func CancelCombinedReview(c context.Context, entityType, recordID string) error {
 	plan, ct, err := findPlan(c, entityType, recordID)
 	if err != nil {
 		return err
 	}
-	var meta struct {
-		Current int `bson:"current_version"`
-	}
-	if err := database.Db.Collection(ct.metaCollection).FindOne(c, bson.D{{Key: "_id", Value: recordID}}).Decode(&meta); err != nil {
+	res, err := database.Db.Collection(combinedPlanCollection).UpdateOne(c,
+		bson.D{{Key: "_id", Value: plan.ID}, {Key: "committing", Value: bson.D{{Key: "$ne", Value: true}}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "cancelled", Value: true}}}})
+	if err != nil {
 		return err
 	}
-	if plan.Committed || (plan.To != plan.From && meta.Current == plan.To) {
+	if res.MatchedCount == 0 {
+		if _, _, err := findPlan(c, entityType, recordID); err != nil {
+			return err
+		}
 		return fmt.Errorf("%s %s: %w", entityType, recordID, ErrWrongState)
 	}
 	cancelCombined(c, ct, plan)
