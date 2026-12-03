@@ -82,7 +82,10 @@ func holdDerived(c context.Context, ct combinedType, plan *combinedPlanDoc, res 
 
 // numberTaken reports whether a version that must be respected holds number v. Another review's
 // held derived version with a larger ID doesn't count: of two reviews that picked one number, the
-// one with the smaller ID keeps it and the other backs off, so they can't both give way.
+// one with the smaller ID keeps it and the other backs off, so they can't both give way. This
+// relies on the unique (record_id, version) index in production to keep an orphaned held version
+// (see holdDerived) from sharing a number with a plan's; without it, as in the test database, the
+// two can coexist until the orphan is deleted.
 func numberTaken(c context.Context, coll *mongo.Collection, recordID string, v int, myID string) (bool, error) {
 	cur, err := coll.Find(c, bson.D{{Key: "record_id", Value: recordID}, {Key: "version", Value: v},
 		{Key: "_id", Value: bson.D{{Key: "$ne", Value: myID}}}}, options.Find().SetProjection(bson.D{{Key: "_id", Value: 1}}))
@@ -382,11 +385,35 @@ func ResumeCombinedReview(c context.Context, entityType, recordID string) (*Comb
 	}
 	// Before the commit every submission must still be in review: one withdrawn or pulled back
 	// since the plan was stored would otherwise have its changes published.
-	if err := claimVersionsWith(c, ct.versionCollection, plan.submittedRefs(), plan.Reviewer, plan.ClaimToken); err != nil {
+	refs, err := refsToClaim(c, ct, plan)
+	if err != nil {
+		return nil, err
+	}
+	if err := claimVersionsWith(c, ct.versionCollection, refs, plan.Reviewer, plan.ClaimToken); err != nil {
 		cancelCombined(c, ct, plan)
 		return nil, claimError(err)
 	}
 	return finishCombinedReview(c, ct, plan)
+}
+
+// refsToClaim are the plan's versions that must still be in review. A promoted submission the plan
+// already set live is part of the plan, not a departure from it, and keeps the claim it took.
+func refsToClaim(c context.Context, ct combinedType, plan *combinedPlanDoc) ([]VersionRef, error) {
+	refs := plan.submittedRefs()
+	if plan.Promoted == nil {
+		return refs, nil
+	}
+	var doc struct {
+		State string `bson:"state"`
+	}
+	err := database.Db.Collection(ct.versionCollection).FindOne(c, VersionRef{plan.RecordID, *plan.Promoted}.filter()).Decode(&doc)
+	if err != nil {
+		return nil, err
+	}
+	if doc.State != string(models.VersionStateLive) {
+		return refs, nil
+	}
+	return slices.DeleteFunc(refs, func(r VersionRef) bool { return r.Version == *plan.Promoted }), nil
 }
 
 // reclaim takes the claims of the plan's still-submitted versions under its stored token. A

@@ -341,3 +341,22 @@ func (s *FirstPublicationTestSuite) TestAResumeBeforeTheCommitRefusesASubmission
 		assert.Equal(s.T(), int64(0), s.planCount(id))
 	})
 }
+
+func (s *FirstPublicationTestSuite) TestAPromotedReviewThatCrashedAfterGoingLiveIsResumed() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		s.addEdit(typ, id, 2, 1, "bob", "b", time.Now())
+		s.crashAt("written")
+		_, err := ApplyCombinedReview(ctx, typ.name, id, s.reviewRequest(1, 2))
+		require.ErrorIs(s.T(), err, errCrash)
+		require.Equal(s.T(), "live", s.versionDocAt(typ, id, 2)["state"], "set live before the commit")
+
+		res, err := ResumeCombinedReview(ctx, typ.name, id)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), 2, res.Version)
+		assert.Equal(s.T(), int32(2), s.currentVersion(typ, id))
+		assert.Equal(s.T(), "live", s.versionDocAt(typ, id, 2)["state"])
+		assert.Equal(s.T(), "archived", s.versionDocAt(typ, id, 1)["state"])
+		assert.Equal(s.T(), int64(0), s.planCount(id))
+	})
+}
