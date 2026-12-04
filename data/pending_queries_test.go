@@ -311,3 +311,25 @@ func TestPageWindowClampsLimitAndStart(t *testing.T) {
 func TestPendingQueriesTestSuite(t *testing.T) {
 	suite.Run(t, new(PendingQueriesTestSuite))
 }
+
+func (s *PendingQueriesTestSuite) TestDecidedSubmissionsAreOwnOnlyAndKeepTheNote() {
+	t, ctx := s.T(), s.T().Context()
+	user := fmt.Sprintf("decided-%d", os.Getpid())
+	rejected := s.pendingPublisher("Rejected", user)
+	s.pendingPublisher("Still pending", user)
+	note := "no"
+	require.NoError(t, RejectPublisherVersion(ctx, rejected, 1, "rev", &note))
+
+	items, total, err := ListOwnDecidedPublishers(ctx, user, 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Equal(t, rejected, items[0].RecordID)
+	require.Equal(t, &note, items[0].ReviewNote)
+	require.Nil(t, items[0].ReviewedBy)
+
+	others, _, err := ListOwnDecidedPublishers(ctx, user+"-other", 0, 0)
+	require.NoError(t, err)
+	require.Empty(t, others)
+	_, _, err = ListOwnDecidedPublishers(ctx, "", 0, 0)
+	require.ErrorIs(t, err, ErrSubmitterRequired)
+}
