@@ -1,4 +1,48 @@
 
+## 0.22.0 - 2026-12-04
+
+### Added
+- Refuse a volume version that repeats a tag name or a property name and value
+- Read a record with current_version 0 as not found for all five types
+- Add pending create and first-publication accept
+- Paged pending queries, reference lookup, name matches
+- Conditional review claims on submitted versions
+- Merge volume link edits against a stored base with reviewer vetoes
+- Count slots by open submission ID
+- Return, pull back, withdraw and resubmit submissions
+- Draft reservations and slot counts by slot ID
+- Combined review model for edits of published records
+- Apply a combined review with a stored, resumable plan
+
+
+### Fixed
+- Replace the version number, not any 99, in the retract message comparison
+- Harden pending create and first-publication accept
+- Keep pending name matches owner-scoped under collation
+- Check cursor close in name match lint
+- Harden claim rollback, conditional first-publication pointer move
+- Apply link vetoes on first publication and guard the volume pointer move
+- Order volume accept writes so a crash or lost race leaves one live version
+- Finish and clean up interrupted volume accepts without orphans
+- Hide the submission ID from non-owners
+- Return the submission ID on version reads and clean up test records
+- Make resubmit safe against concurrent withdraw and repeat
+- Resubmit touches only its own child version
+- Reserve the resubmit version number before inserting
+- Drop a resubmit reservation whose number another version took
+- Verify the slot a draft carries and recount on submit
+- Make a draft reservation single-use when submitting
+- Give a draft claim a lease and a token
+- Promote a combined-review submission only when its content is the result
+- Don't promote a combined-review submission that changed nothing
+- Hold the derived version number and fence cancel against commit
+- Claim again before the commit on resume and break number ties
+- Resume a promoted review that crashed after the submission went live
+- Refuse an accept that applies nothing, and unselected staged images
+- Report a conflicted staged image
+
+
+
 ## 0.21.2 - 2026-12-01
 
 ### Fixed
