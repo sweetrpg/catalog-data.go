@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"github.com/sweetrpg/catalog-objects.go/models"
 	"github.com/sweetrpg/catalog-objects.go/vo"
 	"github.com/sweetrpg/common.go/logging"
 	"github.com/sweetrpg/mongodb.go/constants"
@@ -310,4 +312,80 @@ func TestPageWindowClampsLimitAndStart(t *testing.T) {
 
 func TestPendingQueriesTestSuite(t *testing.T) {
 	suite.Run(t, new(PendingQueriesTestSuite))
+}
+
+func (s *PendingQueriesTestSuite) TestDecidedSubmissionsAreOwnOnlyAndKeepTheNote() {
+	t, ctx := s.T(), s.T().Context()
+	user := fmt.Sprintf("decided-%d", os.Getpid())
+	rejected := s.pendingPublisher("Rejected", user)
+	s.pendingPublisher("Still pending", user)
+	note := "no"
+	require.NoError(t, RejectPublisherVersion(ctx, rejected, 1, "rev", &note))
+
+	items, total, err := ListOwnDecidedPublishers(ctx, user, 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Equal(t, rejected, items[0].RecordID)
+	require.Equal(t, &note, items[0].ReviewNote)
+	require.Nil(t, items[0].ReviewedBy)
+
+	others, _, err := ListOwnDecidedPublishers(ctx, user+"-other", 0, 0)
+	require.NoError(t, err)
+	require.Empty(t, others)
+	_, _, err = ListOwnDecidedPublishers(ctx, "", 0, 0)
+	require.ErrorIs(t, err, ErrSubmitterRequired)
+}
+
+func (s *PendingQueriesTestSuite) TestDecidedIncludesAcceptedButNotDirectWrites() {
+	t, ctx := s.T(), s.T().Context()
+	user := fmt.Sprintf("accepted-%d", os.Getpid())
+	accepted := s.pendingPublisher("Accepted", user)
+	_, _, err := AcceptPublisherVersion(ctx, accepted, 1, nil, "rev", nil)
+	require.NoError(t, err)
+	_, err = AddPublisher(ctx, &vo.PublisherVO{Name: "Direct", CreatedBy: user, UpdatedBy: user})
+	require.NoError(t, err)
+
+	items, total, err := ListOwnDecidedPublishers(ctx, user, 0, 0)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Equal(t, accepted, items[0].RecordID)
+}
+
+func (s *PendingQueriesTestSuite) TestAPartialAcceptIsListedOnce() {
+	t, ctx := s.T(), s.T().Context()
+	user := fmt.Sprintf("partial-%d", os.Getpid())
+	id, err := AddPublisher(ctx, &vo.PublisherVO{Name: "Base", CreatedBy: "rev", UpdatedBy: "rev"})
+	require.NoError(t, err)
+	_, err = UpdatePublisher(ctx, *id, &vo.PublisherVO{Name: "New", Notes: "n", UpdatedBy: user}, models.VersionStateSubmitted)
+	require.NoError(t, err)
+	_, _, err = AcceptPublisherVersion(ctx, *id, 2, []string{"name"}, "rev", nil)
+	require.NoError(t, err)
+
+	items, total, err := ListOwnDecidedPublishers(ctx, user, 0, 0)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Equal(t, 2, items[0].Version)
+}
+
+// A combined review points a partial's resulting_version at a promoted or already current
+// version, which is a real submission and stays listed.
+func (s *PendingQueriesTestSuite) TestAPointedAtSubmissionStaysListed() {
+	t, ctx := s.T(), s.T().Context()
+	user := fmt.Sprintf("pointed-%d", os.Getpid())
+	id := s.pendingPublisher("Promoted", user)
+	_, _, err := AcceptPublisherVersion(ctx, id, 1, nil, "rev", nil)
+	require.NoError(t, err)
+	_, err = database.Db.Collection(publisherVersionCollection).InsertOne(ctx, bson.M{
+		"_id": id + "-other", "record_id": id, "version": 2, "submitted_by": "someone-else",
+		"state": string(models.VersionStatePartiallyAccepted), "resulting_version": 1, "reviewed_at": time.Now(),
+	})
+	require.NoError(t, err)
+
+	items, total, err := ListOwnDecidedPublishers(ctx, user, 0, 0)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Equal(t, 1, items[0].Version)
 }

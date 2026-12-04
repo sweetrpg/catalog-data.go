@@ -1,4 +1,16 @@
 
+## 0.24.0 - 2026-12-04
+
+### Added
+- List a submitter's returned and closed submissions
+- Include accepted submissions in the decided list
+
+
+### Fixed
+- Hide only derived versions, not submissions a review points at
+
+
+
 ## 0.23.0 - 2026-12-04
 
 ### Added
