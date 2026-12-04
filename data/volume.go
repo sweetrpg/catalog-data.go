@@ -372,7 +372,19 @@ func volumeVersionModelToVO(c context.Context, version *models.VolumeVersion) *v
 		ReviewNote:           version.ReviewNote,
 		ResultingVersion:     version.ResultingVersion,
 		SubmissionID:         version.SubmissionID,
+		PendingCredits:       creditVOs(version.PendingCredits),
 	}
+}
+
+func creditVOs(credits []models.Credit) []vo.CreditVO {
+	if len(credits) == 0 {
+		return nil
+	}
+	out := make([]vo.CreditVO, len(credits))
+	for i, c := range credits {
+		out[i] = vo.CreditVO{PersonID: c.PersonID, Role: c.Role}
+	}
+	return out
 }
 
 // volumeVOToVersionFields maps a request VolumeVO's substantive fields onto a new

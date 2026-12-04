@@ -138,11 +138,19 @@ func firstPublicationFields(reviewedBy string, at time.Time, reviewNote *string)
 // Live asset IDs are set at acceptance, so the volume's own CoverAssetId and SampleAssetIds are
 // ignored; the submitter's uploads ride on the version as staged IDs, which acceptance promotes.
 func AddPendingVolume(c context.Context, volume *vo.VolumeVO, submittedBy string, stagedCoverAssetId *string, stagedSampleAssetIds []string) (*string, error) {
+	return AddPendingVolumeWithCredits(c, volume, submittedBy, stagedCoverAssetId, stagedSampleAssetIds, nil)
+}
+
+// AddPendingVolumeWithCredits is AddPendingVolume for a volume proposed with credits.
+// Contributions are separate documents, so the credits are held on the version as PendingCredits;
+// the caller creates them once the volume is accepted.
+func AddPendingVolumeWithCredits(c context.Context, volume *vo.VolumeVO, submittedBy string, stagedCoverAssetId *string, stagedSampleAssetIds []string, credits []models.Credit) (*string, error) {
 	if submittedBy == "" {
 		return nil, ErrSubmitterRequired
 	}
 	version := volumeVOToVersionFields(volume)
 	version.CoverAssetId, version.SampleAssetIds = "", nil
+	version.PendingCredits = credits
 	version.StagedCoverAssetId, version.StagedSampleAssetIds = stagedCoverAssetId, stagedSampleAssetIds
 	version.ReviewedBy, version.ReviewedAt, version.ReviewNote, version.ResultingVersion = nil, nil, nil, nil
 	if err := validateItems(version.Tags, version.Properties, nil, nil); err != nil {
