@@ -31,6 +31,10 @@ func withImageFields(changed []string, cover, samples bool) []string {
 	return changed
 }
 
+func hasStagedCover(v *models.VolumeVersion) bool {
+	return v.StagedCoverAssetId != nil && *v.StagedCoverAssetId != ""
+}
+
 // changesNothing reports a submission with no field, link, image, or credit change to publish over
 // current.
 func changesNothing(proposed, current *models.VolumeVersion, newImages bool) bool {
@@ -49,7 +53,7 @@ func StagedImagesToApply(c context.Context, id string, version int, selectedFiel
 	if submitted == nil {
 		return false, false, fmt.Errorf("volume %s: version %d not found", id, version)
 	}
-	cover = submitted.StagedCoverAssetId != nil && *submitted.StagedCoverAssetId != ""
+	cover = hasStagedCover(submitted)
 	samples = len(submitted.StagedSampleAssetIds) > 0
 	// A first publication has nothing live to conflict with and is accepted whole.
 	if submitted.BaseVersion == nil || (!cover && !samples) {

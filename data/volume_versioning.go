@@ -410,7 +410,10 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		return nil, nil, err
 	}
 
-	changed := withImageFields(volumeVersionChangedFields(&proposed, baseVersion), liveCoverAssetId != nil, liveSampleAssetIds != nil)
+	// A staged file counts even without a live id, so a conflicted one, which the caller doesn't
+	// copy, is still reported.
+	changed := withImageFields(volumeVersionChangedFields(&proposed, baseVersion),
+		hasStagedCover(submitted) || liveCoverAssetId != nil, len(submitted.StagedSampleAssetIds) > 0 || liveSampleAssetIds != nil)
 	target := changed
 	if selectedFields != nil {
 		target = intersectFields(changed, selectedFields)
