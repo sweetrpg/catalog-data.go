@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -366,4 +367,25 @@ func (s *PendingQueriesTestSuite) TestAPartialAcceptIsListedOnce() {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), total)
 	require.Equal(t, 2, items[0].Version)
+}
+
+// A combined review points a partial's resulting_version at a promoted or already current
+// version, which is a real submission and stays listed.
+func (s *PendingQueriesTestSuite) TestAPointedAtSubmissionStaysListed() {
+	t, ctx := s.T(), s.T().Context()
+	user := fmt.Sprintf("pointed-%d", os.Getpid())
+	id := s.pendingPublisher("Promoted", user)
+	_, _, err := AcceptPublisherVersion(ctx, id, 1, nil, "rev", nil)
+	require.NoError(t, err)
+	_, err = database.Db.Collection(publisherVersionCollection).InsertOne(ctx, bson.M{
+		"_id": id + "-other", "record_id": id, "version": 2, "submitted_by": "someone-else",
+		"state": string(models.VersionStatePartiallyAccepted), "resulting_version": 1, "reviewed_at": time.Now(),
+	})
+	require.NoError(t, err)
+
+	items, total, err := ListOwnDecidedPublishers(ctx, user, 0, 0)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Equal(t, 1, items[0].Version)
 }

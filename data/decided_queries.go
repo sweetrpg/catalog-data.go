@@ -20,7 +20,8 @@ var decidedStates = bson.A{
 // decidedPipeline selects one submitter's decided versions: those in decidedStates, plus accepted
 // ones, which are live or archived with a reviewer (a direct editor write has none). The version
 // a partial accept derives is left out, since the partially accepted submission already stands for
-// it. The owner is the first stage's filter.
+// it. resulting_version alone doesn't identify one: a combined review can point it at a real
+// submission. A derived version's submitted_at is the partial's reviewed_at. The owner is the first stage's filter.
 func decidedPipeline(collection, submitterID string) mongo.Pipeline {
 	match := bson.D{{Key: "submitted_by", Value: submitterID}, {Key: "$or", Value: bson.A{
 		bson.D{{Key: "state", Value: bson.D{{Key: "$in", Value: decidedStates}}}},
@@ -33,11 +34,14 @@ func decidedPipeline(collection, submitterID string) mongo.Pipeline {
 		{Key: "from", Value: collection},
 		{Key: "localField", Value: "record_id"},
 		{Key: "foreignField", Value: "record_id"},
-		{Key: "let", Value: bson.D{{Key: "number", Value: "$version"}}},
+		{Key: "let", Value: bson.D{{Key: "number", Value: "$version"}, {Key: "submitted", Value: "$submitted_at"}}},
 		{Key: "pipeline", Value: bson.A{
 			bson.D{{Key: "$match", Value: bson.D{
 				{Key: "state", Value: string(models.VersionStatePartiallyAccepted)},
-				{Key: "$expr", Value: bson.D{{Key: "$eq", Value: bson.A{"$resulting_version", "$$number"}}}},
+				{Key: "$expr", Value: bson.D{{Key: "$and", Value: bson.A{
+					bson.D{{Key: "$eq", Value: bson.A{"$resulting_version", "$$number"}}},
+					bson.D{{Key: "$eq", Value: bson.A{"$reviewed_at", "$$submitted"}}},
+				}}}},
 			}}},
 			bson.D{{Key: "$limit", Value: 1}},
 		}},
