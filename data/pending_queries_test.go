@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"github.com/sweetrpg/catalog-objects.go/models"
 	"github.com/sweetrpg/catalog-objects.go/vo"
 	"github.com/sweetrpg/common.go/logging"
 	"github.com/sweetrpg/mongodb.go/constants"
@@ -332,4 +333,37 @@ func (s *PendingQueriesTestSuite) TestDecidedSubmissionsAreOwnOnlyAndKeepTheNote
 	require.Empty(t, others)
 	_, _, err = ListOwnDecidedPublishers(ctx, "", 0, 0)
 	require.ErrorIs(t, err, ErrSubmitterRequired)
+}
+
+func (s *PendingQueriesTestSuite) TestDecidedIncludesAcceptedButNotDirectWrites() {
+	t, ctx := s.T(), s.T().Context()
+	user := fmt.Sprintf("accepted-%d", os.Getpid())
+	accepted := s.pendingPublisher("Accepted", user)
+	_, _, err := AcceptPublisherVersion(ctx, accepted, 1, nil, "rev", nil)
+	require.NoError(t, err)
+	_, err = AddPublisher(ctx, &vo.PublisherVO{Name: "Direct", CreatedBy: user, UpdatedBy: user})
+	require.NoError(t, err)
+
+	items, total, err := ListOwnDecidedPublishers(ctx, user, 0, 0)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Equal(t, accepted, items[0].RecordID)
+}
+
+func (s *PendingQueriesTestSuite) TestAPartialAcceptIsListedOnce() {
+	t, ctx := s.T(), s.T().Context()
+	user := fmt.Sprintf("partial-%d", os.Getpid())
+	id, err := AddPublisher(ctx, &vo.PublisherVO{Name: "Base", CreatedBy: "rev", UpdatedBy: "rev"})
+	require.NoError(t, err)
+	_, err = UpdatePublisher(ctx, *id, &vo.PublisherVO{Name: "New", Notes: "n", UpdatedBy: user}, models.VersionStateSubmitted)
+	require.NoError(t, err)
+	_, _, err = AcceptPublisherVersion(ctx, *id, 2, []string{"name"}, "rev", nil)
+	require.NoError(t, err)
+
+	items, total, err := ListOwnDecidedPublishers(ctx, user, 0, 0)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Equal(t, 2, items[0].Version)
 }
