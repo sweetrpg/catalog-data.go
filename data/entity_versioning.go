@@ -477,6 +477,9 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 	now := time.Now()
 
 	if selectedFields == nil && *submittedLC.BaseVersion == meta.CurrentVersion {
+		if len(cfg.changedFields(submitted, current)) == 0 {
+			return nil, nil, ErrNoChangesAccepted
+		}
 		if err := cfg.archiveVersion(c, id, meta.CurrentVersion); err != nil {
 			return nil, nil, err
 		}
@@ -523,14 +526,16 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 	}
 
 	derived := *current
-	var conflicts, accepted []string
+	var conflicts []string
 	for _, field := range target {
 		if !reflect.DeepEqual(cfg.fieldValue(current, field), cfg.fieldValue(baseVersion, field)) {
 			conflicts = append(conflicts, field)
 			continue
 		}
 		cfg.setFieldValue(&derived, field, cfg.fieldValue(submitted, field))
-		accepted = append(accepted, field)
+	}
+	if len(cfg.changedFields(&derived, current)) == 0 {
+		return nil, conflicts, ErrNoChangesAccepted
 	}
 
 	nextVersion, err := cfg.nextVersionNumber(c, id)
@@ -570,7 +575,6 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 		return nil, nil, err
 	}
 
-	_ = accepted
 	return &derived, conflicts, nil
 }
 

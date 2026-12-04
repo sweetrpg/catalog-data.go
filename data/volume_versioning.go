@@ -350,6 +350,9 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		if err != nil {
 			return nil, nil, err
 		}
+		if changesNothing(submitted, current, liveCoverAssetId != nil || liveSampleAssetIds != nil) {
+			return nil, nil, ErrNoChangesAccepted
+		}
 		submitted.State = models.VersionStateLive
 		submitted.ReviewedBy = &reviewedBy
 		submitted.ReviewedAt = &now
@@ -407,7 +410,10 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		return nil, nil, err
 	}
 
-	changed := volumeVersionChangedFields(&proposed, baseVersion)
+	// A staged file counts even without a live id, so a conflicted one, which the caller doesn't
+	// copy, is still reported.
+	changed := withImageFields(volumeVersionChangedFields(&proposed, baseVersion),
+		hasStagedCover(submitted) || liveCoverAssetId != nil, len(submitted.StagedSampleAssetIds) > 0 || liveSampleAssetIds != nil)
 	target := changed
 	if selectedFields != nil {
 		target = intersectFields(changed, selectedFields)
@@ -417,6 +423,7 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 	derived := *current
 	var conflicts []string
 	var accepted []string
+	newImages := false
 	if links != nil {
 		target, err = mergeVolumeLinks(&derived, &proposed, baseVersion, current, target, selectedFields, *links)
 		if err != nil {
@@ -430,6 +437,18 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 		}
 		setVolumeVersionFieldValue(&derived, field, volumeVersionFieldValue(&proposed, field))
 		accepted = append(accepted, field)
+		// The live ids apply only to an image that is selected and doesn't conflict.
+		switch {
+		case field == coverField && liveCoverAssetId != nil:
+			derived.CoverAssetId, newImages = *liveCoverAssetId, true
+		case field == samplesField && liveSampleAssetIds != nil:
+			derived.SampleAssetIds, newImages = liveSampleAssetIds, true
+		}
+	}
+	// Without a link review, derived keeps current's credits and there are none to compare.
+	creditsUnchanged := links == nil || sameCredits(derived.PendingCredits, *links.CurrentCredits)
+	if !newImages && creditsUnchanged && len(volumeVersionChangedFields(&derived, current)) == 0 {
+		return nil, conflicts, ErrNoChangesAccepted
 	}
 
 	if err := validateItems(derived.Tags, derived.Properties, current.Tags, current.Properties); err != nil {
@@ -454,12 +473,6 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 	derived.ResultingVersion = nil
 	derived.StagedCoverAssetId = nil
 	derived.StagedSampleAssetIds = nil
-	if liveCoverAssetId != nil {
-		derived.CoverAssetId = *liveCoverAssetId
-	}
-	if liveSampleAssetIds != nil {
-		derived.SampleAssetIds = liveSampleAssetIds
-	}
 
 	// The unique (record_id, version) index refuses a number another accept took; the conditional
 	// pointer move refuses a derivation from a version that is no longer current. Either way

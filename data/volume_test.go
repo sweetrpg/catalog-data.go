@@ -531,7 +531,7 @@ func (suite *VolumeDataTestSuite) TestAcceptWithLinksNoVetoPublishesSubmissionAn
 }
 
 func (suite *VolumeDataTestSuite) TestAcceptWithLinksVetoDerivesVersionWithoutLink() {
-	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}, credits: []models.Credit{{PersonID: "person-1", Role: "author"}}})
+	v := suite.submitLinkEdit(linkEdit{title: "Retitled", publishers: []string{"p-new"}, credits: []models.Credit{{PersonID: "person-1", Role: "author"}}})
 
 	_, err := suite.acceptLinks(v, nil, LinkReview{CurrentCredits: noCredits().CurrentCredits,
 		Vetoes: LinkVetoes{AddedPublisherIDs: []string{"p-new"}, AddedPersonIDs: []string{"person-1"}}})
@@ -573,7 +573,7 @@ func (suite *VolumeDataTestSuite) TestAcceptWithLinksVetoedRemovalKeepsItem() {
 }
 
 func (suite *VolumeDataTestSuite) TestAcceptWithLinksVetoesStudioAndLicense() {
-	v := suite.submitLinkEdit(linkEdit{studios: []string{"s-new"}, licenses: []string{"l-new"}})
+	v := suite.submitLinkEdit(linkEdit{title: "Retitled", studios: []string{"s-new"}, licenses: []string{"l-new"}})
 
 	_, err := suite.acceptLinks(v, nil, LinkReview{CurrentCredits: noCredits().CurrentCredits,
 		Vetoes: LinkVetoes{AddedStudioIDs: []string{"s-new"}, AddedLicenseIDs: []string{"l-new"}}})
@@ -597,7 +597,7 @@ func (suite *VolumeDataTestSuite) TestAcceptWithLinksRequiresCurrentCredits() {
 }
 
 func (suite *VolumeDataTestSuite) TestAcceptWithLinksCurrentCreditsCarryIntoDerivedVersion() {
-	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	v := suite.submitLinkEdit(linkEdit{title: "Retitled", publishers: []string{"p-new"}})
 	current := []models.Credit{{PersonID: "live-person", Role: "editor"}}
 
 	_, err := suite.acceptLinks(v, nil, LinkReview{CurrentCredits: &current, Vetoes: LinkVetoes{AddedPublisherIDs: []string{"p-new"}}})
@@ -679,7 +679,7 @@ func (suite *VolumeDataTestSuite) TestConcurrentAcceptsOfTwoSubmissionsPublishOn
 }
 
 func (suite *VolumeDataTestSuite) TestPointerFailureOtherThanARaceLeavesDerivedVersion() {
-	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	v := suite.submitLinkEdit(linkEdit{title: "Retitled", publishers: []string{"p-new"}})
 	orig := pointerMover
 	pointerMover = func(context.Context, string, int, int, string) error { return errors.New("timeout") }
 	_, err := suite.acceptLinks(v, nil, LinkReview{CurrentCredits: noCredits().CurrentCredits, Vetoes: LinkVetoes{AddedPublisherIDs: []string{"p-new"}}})
@@ -700,7 +700,7 @@ func (suite *VolumeDataTestSuite) TestPointerFailureOtherThanARaceLeavesDerivedV
 }
 
 func (suite *VolumeDataTestSuite) TestLostRaceRevertsSubmissionAndRemovesDerived() {
-	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	v := suite.submitLinkEdit(linkEdit{title: "Retitled", publishers: []string{"p-new"}})
 	orig := pointerMover
 	pointerMover = func(context.Context, string, int, int, string) error { return ErrConcurrentAccept }
 	_, err := suite.acceptLinks(v, nil, LinkReview{CurrentCredits: noCredits().CurrentCredits, Vetoes: LinkVetoes{AddedPublisherIDs: []string{"p-new"}}})
@@ -739,7 +739,7 @@ func (suite *VolumeDataTestSuite) TestPromoteResumesAfterCrashAfterPointerMove()
 
 func (suite *VolumeDataTestSuite) TestDerivedResumesAfterCrashAfterPointerMove() {
 	ctx := suite.T().Context()
-	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	v := suite.submitLinkEdit(linkEdit{title: "Retitled", publishers: []string{"p-new"}})
 	orig := pointerMover
 	// Crash right after the pointer moved: the move is applied, then the process dies.
 	pointerMover = func(c context.Context, id string, from, to int, by string) error {
@@ -773,7 +773,7 @@ func (suite *VolumeDataTestSuite) vetoPublisher(v int) (*vo.VolumeVersionVO, err
 }
 
 func (suite *VolumeDataTestSuite) TestDerivedResumesAfterCrashBeforeBaseArchive() {
-	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	v := suite.submitLinkEdit(linkEdit{title: "Retitled", publishers: []string{"p-new"}})
 	_, err := suite.vetoPublisher(v)
 	assert.NoError(suite.T(), err)
 	assert.NoError(suite.T(), setVolumeVersionState(suite.T().Context(), suite.seedVolumeID, 1, bson.D{{Key: "state", Value: string(models.VersionStateLive)}}))
@@ -787,7 +787,7 @@ func (suite *VolumeDataTestSuite) TestDerivedResumesAfterCrashBeforeBaseArchive(
 
 func (suite *VolumeDataTestSuite) TestResumeAfterAnotherAcceptTookThePointerCleansUp() {
 	ctx := suite.T().Context()
-	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	v := suite.submitLinkEdit(linkEdit{title: "Retitled", publishers: []string{"p-new"}})
 	orig := pointerMover
 	pointerMover = func(context.Context, string, int, int, string) error { return errors.New("timeout") }
 	_, err := suite.vetoPublisher(v)
@@ -805,7 +805,7 @@ func (suite *VolumeDataTestSuite) TestResumeAfterAnotherAcceptTookThePointerClea
 
 func (suite *VolumeDataTestSuite) TestRetryAfterCrashBetweenFlipAndDerivedInsertDerivesOnce() {
 	ctx := suite.T().Context()
-	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	v := suite.submitLinkEdit(linkEdit{title: "Retitled", publishers: []string{"p-new"}})
 	assert.NoError(suite.T(), setVolumeVersionState(ctx, suite.seedVolumeID, v, bson.D{
 		{Key: "state", Value: string(models.VersionStatePartiallyAccepted)},
 		{Key: "reviewed_by", Value: "editor-1"}, {Key: "resulting_version", Value: v + 1}}))
@@ -823,4 +823,12 @@ func (suite *VolumeDataTestSuite) TestLateRevertDoesNotUnpublishAnAcceptedVersio
 
 	revertVolumeAccept(suite.T().Context(), suite.seedVolumeID, v, models.VersionStateLive)
 	assert.Equal(suite.T(), models.VersionStateLive, suite.stored(v).State)
+}
+
+func (suite *VolumeDataTestSuite) TestVetoingEveryChangeIsRefused() {
+	v := suite.submitLinkEdit(linkEdit{publishers: []string{"p-new"}})
+	_, err := suite.vetoPublisher(v)
+	assert.ErrorIs(suite.T(), err, ErrNoChangesAccepted)
+	assert.Equal(suite.T(), models.VersionStateSubmitted, suite.stored(v).State)
+	assert.Len(suite.T(), suite.versionCount(), 2)
 }
