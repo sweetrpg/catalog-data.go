@@ -16,4 +16,8 @@ func (s *PendingQueriesTestSuite) TestAPendingVolumeKeepsItsCredits() {
 	version, err := GetVolumeVersion(ctx, *id, 1, VersionReader{UserID: "alice"})
 	require.NoError(t, err)
 	require.Equal(t, []vo.CreditVO{{PersonID: "p1", Role: "author"}}, version.PendingCredits)
+
+	reviewer, err := GetVolumeVersion(ctx, *id, 1, VersionReader{UserID: "rev", Reviewer: true})
+	require.NoError(t, err)
+	require.Len(t, reviewer.PendingCredits, 1)
 }
