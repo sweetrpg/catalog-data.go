@@ -15,6 +15,7 @@ func (s *FirstPublicationTestSuite) draftUser(name string) string {
 	require.NoError(s.T(), EnsureDraftReservationIndexes(s.T().Context()))
 	s.T().Cleanup(func() {
 		_, _ = database.Db.Collection(draftReservationCollection).DeleteMany(s.T().Context(), bson.M{"user_id": name})
+		_, _ = database.Db.Collection(expiredDraftCollection).DeleteMany(s.T().Context(), bson.M{"user_id": name})
 	})
 	return name
 }
@@ -368,4 +369,30 @@ func (s *FirstPublicationTestSuite) TestAClaimPastTheLeaseCanBeTakenAgain() {
 			assert.NotEqual(s.T(), first, second)
 		})
 	}
+}
+
+func (s *FirstPublicationTestSuite) TestAnExpiredDraftStaysReadableAfterANewOne() {
+	s.eachType(func(typ firstPublicationType, _ string) {
+		u := s.draftUser("draft-expired-read")
+		old, err := s.reserve(typ, u, "rec-1", "", 0)
+		require.NoError(s.T(), err)
+		_, err = database.Db.Collection(draftReservationCollection).UpdateOne(s.T().Context(),
+			bson.M{"_id": old.ID}, bson.M{"$set": bson.M{"expires_at": time.Now().Add(-time.Hour)}})
+		require.NoError(s.T(), err)
+		fresh, err := s.reserve(typ, u, "rec-2", "", 0)
+		require.NoError(s.T(), err)
+
+		list, err := ListUserDrafts(s.T().Context(), typ.name, u)
+		require.NoError(s.T(), err)
+		require.Len(s.T(), list, 2)
+		assert.Equal(s.T(), []string{fresh.ID, old.ID}, []string{list[0].ID, list[1].ID})
+		others, err := ListUserDrafts(s.T().Context(), typ.name, "someone-else")
+		require.NoError(s.T(), err)
+		assert.Empty(s.T(), others)
+
+		require.NoError(s.T(), ReleaseDraft(s.T().Context(), old.ID, u))
+		list, err = ListUserDrafts(s.T().Context(), typ.name, u)
+		require.NoError(s.T(), err)
+		assert.Len(s.T(), list, 1)
+	})
 }

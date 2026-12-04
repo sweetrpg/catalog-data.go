@@ -15,6 +15,13 @@ import (
 
 const draftReservationCollection = "draft_reservations"
 
+// expiredDraftCollection keeps reservations that a newer one replaced after they expired, so
+// their owner can still be told. The one-draft index doesn't apply there.
+const expiredDraftCollection = "expired_draft_reservations"
+
+// ExpiredDraftRetention is how long an expired reservation can still be read.
+const ExpiredDraftRetention = 30 * 24 * time.Hour
+
 // NewRecord is the RecordID of a draft for a record that doesn't exist yet.
 const NewRecord = "new"
 
@@ -73,6 +80,13 @@ func EnsureDraftReservationIndexes(c context.Context) error {
 	})
 	if err != nil {
 		return fmt.Errorf("draft reservations: create user+type index: %w", err)
+	}
+	_, err = database.Db.Collection(expiredDraftCollection).Indexes().CreateOne(c, mongo.IndexModel{
+		Keys:    bson.D{{Key: "expires_at", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(int32(ExpiredDraftRetention / time.Second)),
+	})
+	if err != nil {
+		return fmt.Errorf("draft reservations: create expired TTL index: %w", err)
 	}
 	return nil
 }
@@ -237,6 +251,9 @@ func ReserveDraft(c context.Context, r DraftRequest) (*DraftReservation, error) 
 			}
 			return d, err
 		case err == nil:
+			if err := retireDraft(c, existing); err != nil {
+				return nil, err
+			}
 			// Only the exact expired reservation is removed, so a fresh one isn't.
 			if _, err := coll.DeleteOne(c, bson.D{{Key: "_id", Value: existing.ID}, {Key: "expires_at", Value: existing.ExpiresAt}}); err != nil {
 				return nil, err
@@ -304,10 +321,14 @@ func RenewDraft(c context.Context, id, userID string, ttl time.Duration) (*Draft
 	return renewDraft(c, id, userID, ttl)
 }
 
-// ReleaseDraft deletes a user's reservation: the draft was submitted or discarded. Releasing one
-// that is already gone is not an error.
+// ReleaseDraft deletes a user's reservation: the draft was submitted or discarded, or the notice
+// of an expired one was dismissed. Releasing one that is already gone is not an error.
 func ReleaseDraft(c context.Context, id, userID string) error {
-	_, err := database.Db.Collection(draftReservationCollection).DeleteOne(c, bson.D{{Key: "_id", Value: id}, {Key: "user_id", Value: userID}})
+	filter := bson.D{{Key: "_id", Value: id}, {Key: "user_id", Value: userID}}
+	if _, err := database.Db.Collection(draftReservationCollection).DeleteOne(c, filter); err != nil {
+		return err
+	}
+	_, err := database.Db.Collection(expiredDraftCollection).DeleteOne(c, filter)
 	return err
 }
 
