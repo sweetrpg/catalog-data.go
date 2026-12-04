@@ -63,7 +63,7 @@ func personVersionToVO(version *models.PersonVersion) *vo.PersonVersionVO {
 			State: vo.VersionState(version.State), BaseVersion: version.BaseVersion,
 			SubmittedBy: version.SubmittedBy, SubmittedAt: version.SubmittedAt,
 			ReviewedBy: version.ReviewedBy, ReviewedAt: version.ReviewedAt,
-			ReviewNote: version.ReviewNote, ResultingVersion: version.ResultingVersion,
+			ReviewNote: version.ReviewNote, ResultingVersion: version.ResultingVersion, SubmissionID: version.SubmissionID,
 		},
 	}
 }
@@ -93,13 +93,20 @@ func AddPerson(c context.Context, person *vo.PersonVO) (*string, error) {
 	return personVersioning.addEntity(c, &version, person.CreatedBy)
 }
 
+// AddPendingPerson creates a person a submitter proposed; it stays unpublished until a reviewer
+// accepts it.
+func AddPendingPerson(c context.Context, person *vo.PersonVO, submittedBy string) (*string, error) {
+	version := personVersionFields(person)
+	return personVersioning.addPendingEntity(c, &version, submittedBy)
+}
+
 // GetPerson returns the flattened view of a person.
 func GetPerson(c context.Context, id string) (*vo.PersonVO, error) {
 	meta, err := personVersioning.getMeta(c, id)
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		return nil, nil
 	}
 	version, err := personVersioning.getVersion(c, id, meta.CurrentVersion)

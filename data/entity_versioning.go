@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -249,7 +250,7 @@ func (cfg entityVersioningConfig[T]) ensureIndexes(c context.Context) error {
 			return fmt.Errorf("%s: create %s index: %w", cfg.typeName, field, err)
 		}
 	}
-	return nil
+	return cfg.ensureNameMatchIndex(c)
 }
 
 func (cfg entityVersioningConfig[T]) getMeta(c context.Context, id string) (*models.EntityMeta, error) {
@@ -390,6 +391,10 @@ func (cfg entityVersioningConfig[T]) createVersionWithSubmission(c context.Conte
 	lc.BaseVersion = &baseVersion
 	lc.SubmittedBy = submittedBy
 	lc.SubmittedAt = submittedAt
+	lc.SubmissionID = ""
+	if state == models.VersionStateSubmitted {
+		lc.SubmissionID = submissionIDFor(c)
+	}
 
 	if _, err := database.Insert[T](cfg.versionCollection, *entity); err != nil {
 		return nil, err
@@ -433,6 +438,11 @@ func (cfg entityVersioningConfig[T]) versionOf(v *T) int {
 // acceptVersion reviews a submitted version - see AcceptVolumeVersion's doc comment for the full
 // accept-all/accept-selected/conflict semantics this mirrors exactly, minus staged-asset handling.
 func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string, version int, selectedFields []string, reviewedBy string, reviewNote *string) (*T, []string, error) {
+	release, err := claimForReview(c, cfg.versionCollection, id, version, reviewedBy)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
 	submitted, err := cfg.getVersion(c, id, version)
 	if err != nil {
 		return nil, nil, err
@@ -441,11 +451,11 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 		return nil, nil, fmt.Errorf("%s %s: version %d not found", cfg.typeName, id, version)
 	}
 	submittedLC := cfg.lifecycle(submitted)
+	if submittedLC.BaseVersion == nil {
+		return cfg.acceptFirstPublication(c, id, version, submitted, selectedFields, reviewedBy, reviewNote)
+	}
 	if submittedLC.State != models.VersionStateSubmitted {
 		return nil, nil, fmt.Errorf("%s %s: version %d is not submitted (state: %s)", cfg.typeName, id, version, submittedLC.State)
-	}
-	if submittedLC.BaseVersion == nil {
-		return nil, nil, fmt.Errorf("%s %s: version %d has no base version to review against", cfg.typeName, id, version)
 	}
 
 	meta, err := cfg.getMeta(c, id)
@@ -467,6 +477,9 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 	now := time.Now()
 
 	if selectedFields == nil && *submittedLC.BaseVersion == meta.CurrentVersion {
+		if len(cfg.changedFields(submitted, current)) == 0 {
+			return nil, nil, ErrNoChangesAccepted
+		}
 		if err := cfg.archiveVersion(c, id, meta.CurrentVersion); err != nil {
 			return nil, nil, err
 		}
@@ -513,14 +526,16 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 	}
 
 	derived := *current
-	var conflicts, accepted []string
+	var conflicts []string
 	for _, field := range target {
 		if !reflect.DeepEqual(cfg.fieldValue(current, field), cfg.fieldValue(baseVersion, field)) {
 			conflicts = append(conflicts, field)
 			continue
 		}
 		cfg.setFieldValue(&derived, field, cfg.fieldValue(submitted, field))
-		accepted = append(accepted, field)
+	}
+	if len(cfg.changedFields(&derived, current)) == 0 {
+		return nil, conflicts, ErrNoChangesAccepted
 	}
 
 	nextVersion, err := cfg.nextVersionNumber(c, id)
@@ -560,12 +575,16 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 		return nil, nil, err
 	}
 
-	_ = accepted
 	return &derived, conflicts, nil
 }
 
 // rejectVersion marks a submitted version rejected, with an optional note.
 func (cfg entityVersioningConfig[T]) rejectVersion(c context.Context, id string, version int, reviewedBy string, reviewNote *string) error {
+	release, err := claimForReview(c, cfg.versionCollection, id, version, reviewedBy)
+	if err != nil {
+		return err
+	}
+	defer release()
 	submitted, err := cfg.getVersion(c, id, version)
 	if err != nil {
 		return err
@@ -599,7 +618,10 @@ func (cfg entityVersioningConfig[T]) retractVersion(c context.Context, id string
 	if lc.State != models.VersionStateSubmitted {
 		return nil, fmt.Errorf("%s %s: version %d is not submitted", cfg.typeName, id, version)
 	}
-	if err := cfg.setVersionState(c, id, version, bson.D{{Key: "state", Value: string(models.VersionStateWithdrawn)}}); err != nil {
+	if err := withdrawUnclaimed(c, cfg.versionCollection, VersionRef{id, version}, submitterID); err != nil {
+		if errors.Is(err, errNotClaimable) {
+			return nil, fmt.Errorf("%s %s: version %d is not submitted", cfg.typeName, id, version)
+		}
 		return nil, err
 	}
 	lc.State = models.VersionStateWithdrawn
@@ -612,7 +634,7 @@ func (cfg entityVersioningConfig[T]) setCurrentVersion(c context.Context, id str
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		return nil, nil
 	}
 	target, err := cfg.getVersion(c, id, version)
@@ -668,13 +690,9 @@ func (cfg entityVersioningConfig[T]) restore(c context.Context, id string, resto
 	return err
 }
 
-// countSubmittedBySubmitter counts a submitter's currently-pending (state: submitted) versions.
+// countSubmittedBySubmitter counts the slots a submitter holds; see CountOpenSubmissions.
 func (cfg entityVersioningConfig[T]) countSubmittedBySubmitter(c context.Context, submittedBy string) (int64, error) {
-	filter := bson.D{
-		{Key: "submitted_by", Value: submittedBy},
-		{Key: "state", Value: string(models.VersionStateSubmitted)},
-	}
-	return database.Db.Collection(cfg.versionCollection).CountDocuments(c, filter)
+	return countOpenSubmissions(c, cfg.versionCollection, submittedBy)
 }
 
 // migrationConfig wires the generic one-time backfill below (shared across publisher, studio,

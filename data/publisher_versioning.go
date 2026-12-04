@@ -67,7 +67,7 @@ func publisherVersionToVO(version *models.PublisherVersion) *vo.PublisherVersion
 			State: vo.VersionState(version.State), BaseVersion: version.BaseVersion,
 			SubmittedBy: version.SubmittedBy, SubmittedAt: version.SubmittedAt,
 			ReviewedBy: version.ReviewedBy, ReviewedAt: version.ReviewedAt,
-			ReviewNote: version.ReviewNote, ResultingVersion: version.ResultingVersion,
+			ReviewNote: version.ReviewNote, ResultingVersion: version.ResultingVersion, SubmissionID: version.SubmissionID,
 		},
 	}
 }
@@ -97,6 +97,13 @@ func AddPublisher(c context.Context, publisher *vo.PublisherVO) (*string, error)
 	return publisherVersioning.addEntity(c, &version, publisher.CreatedBy)
 }
 
+// AddPendingPublisher creates a publisher a submitter proposed; it stays unpublished until a
+// reviewer accepts it.
+func AddPendingPublisher(c context.Context, publisher *vo.PublisherVO, submittedBy string) (*string, error) {
+	version := publisherVersionFields(publisher)
+	return publisherVersioning.addPendingEntity(c, &version, submittedBy)
+}
+
 // GetPublisher returns the flattened view of a publisher - matching the shape this function
 // returned before meta/version were split.
 func GetPublisher(c context.Context, id string) (*vo.PublisherVO, error) {
@@ -104,7 +111,7 @@ func GetPublisher(c context.Context, id string) (*vo.PublisherVO, error) {
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		return nil, nil
 	}
 	version, err := publisherVersioning.getVersion(c, id, meta.CurrentVersion)

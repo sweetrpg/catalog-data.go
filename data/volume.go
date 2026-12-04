@@ -27,6 +27,9 @@ func AddVolume(c context.Context, volume *vo.VolumeVO) (*string, error) {
 	defer span.End()
 
 	version := volumeVOToVersionFields(volume)
+	if err := validateItems(version.Tags, version.Properties, nil, nil); err != nil {
+		return nil, err
+	}
 	if _, err := filterDeletedSystems(c, &version); err != nil {
 		return nil, err
 	}
@@ -109,6 +112,9 @@ func createVolumeVersion(c context.Context, id string, volume *vo.VolumeVO, stat
 
 	baseVersion := meta.CurrentVersion
 	newVersion := volumeVOToVersionFields(volume)
+	if err := validateAgainstCurrent(c, id, meta.CurrentVersion, &newVersion); err != nil {
+		return nil, err
+	}
 	if _, err := filterDeletedSystems(c, &newVersion); err != nil {
 		return nil, err
 	}
@@ -119,6 +125,10 @@ func createVolumeVersion(c context.Context, id string, volume *vo.VolumeVO, stat
 	newVersion.BaseVersion = &baseVersion
 	newVersion.SubmittedBy = submittedBy
 	newVersion.SubmittedAt = submittedAt
+	newVersion.SubmissionID = ""
+	if state == models.VersionStateSubmitted {
+		newVersion.SubmissionID = submissionIDFor(c)
+	}
 	newVersion.StagedCoverAssetId = stagedCoverAssetId
 	newVersion.StagedSampleAssetIds = stagedSampleAssetIds
 
@@ -190,7 +200,7 @@ func GetVolume(c context.Context, id string) (*vo.VolumeVO, error) {
 		logging.Logger.Error(fmt.Sprintf("Error while querying database for VolumeMeta: %+v", err))
 		return nil, err
 	}
-	if meta == nil {
+	if meta == nil || !isPublished(meta.CurrentVersion) {
 		logging.Logger.Info(fmt.Sprintf("Volume not found for ID: %s", id))
 		return nil, nil
 	}
@@ -361,6 +371,7 @@ func volumeVersionModelToVO(c context.Context, version *models.VolumeVersion) *v
 		ReviewedAt:           version.ReviewedAt,
 		ReviewNote:           version.ReviewNote,
 		ResultingVersion:     version.ResultingVersion,
+		SubmissionID:         version.SubmissionID,
 	}
 }
 
