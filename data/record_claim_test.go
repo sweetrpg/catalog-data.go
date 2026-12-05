@@ -65,3 +65,21 @@ func (s *PendingQueriesTestSuite) TestAnExpiredRecordClaimCanBeTakenAndNotRenewe
 	require.NoError(t, err)
 	require.True(t, cancelled)
 }
+
+func (s *PendingQueriesTestSuite) TestARecordClaimAndACombinedPlanExcludeEachOther() {
+	t, ctx := s.T(), s.T().Context()
+	record := primitive.NewObjectID().Hex()
+	_, err := database.Db.Collection(combinedPlanCollection).InsertOne(ctx,
+		bson.M{"_id": "plan-" + record, "type": "volume", "record_id": record, "claim_token": "plan-token"})
+	require.NoError(t, err)
+
+	_, err = ClaimRecord(ctx, "volume", record, "rev")
+	require.ErrorIs(t, err, ErrReviewInProgress)
+	token, err := ClaimRecord(ContextWithClaim(ctx, "plan-token"), "volume", record, "rev")
+	require.NoError(t, err, "the plan's holder may claim the record")
+
+	require.ErrorIs(t, checkNoOtherRecordClaim(ctx, "volume", record, "another"), ErrReviewInProgress)
+	require.NoError(t, checkNoOtherRecordClaim(ctx, "volume", record, token))
+	_, err = database.Db.Collection(combinedPlanCollection).DeleteOne(ctx, bson.M{"_id": "plan-" + record})
+	require.NoError(t, err)
+}

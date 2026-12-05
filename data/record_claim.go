@@ -19,7 +19,8 @@ import (
 // takes it first, validates under it, copies, writes, and releases it. That holds for single,
 // bundle, and combined accepts and for an editor's direct finalize.
 //
-// It is advisory: the accept and update functions don't check it, so every such caller must.
+// It excludes a combined review of the record under another token, in both directions. Otherwise
+// it is advisory: the accept and update functions don't check it, so every such caller must.
 
 const recordClaimCollection = "record_claims"
 
@@ -74,7 +75,31 @@ func ClaimRecord(c context.Context, entityType, recordID, by string) (string, er
 	if err != nil {
 		return "", err
 	}
+	if err := checkNoOtherCombinedPlan(c, entityType, recordID, token); err != nil {
+		return "", errors.Join(err, ReleaseRecordClaim(context.WithoutCancel(c), entityType, recordID, token))
+	}
 	return token, nil
+}
+
+// checkNoOtherCombinedPlan is ErrReviewInProgress while a combined review under another token
+// holds the record.
+func checkNoOtherCombinedPlan(c context.Context, entityType, recordID, token string) error {
+	n, err := database.Db.Collection(combinedPlanCollection).CountDocuments(c, bson.D{{Key: "type", Value: entityType},
+		{Key: "record_id", Value: recordID}, {Key: "claim_token", Value: bson.D{{Key: "$ne", Value: token}}}})
+	if err == nil && n > 0 {
+		err = fmt.Errorf("%s %s: %w", entityType, recordID, ErrReviewInProgress)
+	}
+	return err
+}
+
+// checkNoOtherRecordClaim is ErrReviewInProgress while another token's record claim is live.
+func checkNoOtherRecordClaim(c context.Context, entityType, recordID, token string) error {
+	n, err := database.Db.Collection(recordClaimCollection).CountDocuments(c, bson.D{{Key: "_id", Value: entityType + "/" + recordID},
+		{Key: "token", Value: bson.D{{Key: "$ne", Value: token}}}, {Key: "expires_at", Value: bson.D{{Key: "$gt", Value: time.Now()}}}})
+	if err == nil && n > 0 {
+		err = fmt.Errorf("%s %s: %w", entityType, recordID, ErrReviewInProgress)
+	}
+	return err
 }
 
 // RenewRecordClaim restarts the lease. ErrReviewInProgress means the claim is no longer the
