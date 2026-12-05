@@ -172,12 +172,22 @@ func ApplyCombinedReview(c context.Context, entityType, recordID string, req Com
 	}
 	// The token is stored with the plan before any claim is taken, so a crash can't lose it and
 	// cancel can always release the claims.
-	plan.ClaimToken = primitive.NewObjectID().Hex()
+	// A caller holding the record claim lends its token, so the two claims don't exclude each other.
+	if plan.ClaimToken = heldClaim(c); plan.ClaimToken == "" {
+		plan.ClaimToken = primitive.NewObjectID().Hex()
+	}
 	if _, err := database.Db.Collection(combinedPlanCollection).InsertOne(c, plan); err != nil {
 		dropDerived(c, ct, plan)
 		if mongo.IsDuplicateKeyError(err) {
 			return nil, fmt.Errorf("%s %s: %w", entityType, recordID, ErrReviewInProgress)
 		}
+		return nil, err
+	}
+	// Plan first, then look: ClaimRecord claims first, then looks. Of two racing, at least one
+	// sees the other.
+	if err := checkNoOtherRecordClaim(c, entityType, recordID, plan.ClaimToken); err != nil {
+		dropPlan(c, plan.ID)
+		dropDerived(c, ct, plan)
 		return nil, err
 	}
 	if err := combinedStepHook("planned"); err != nil {
