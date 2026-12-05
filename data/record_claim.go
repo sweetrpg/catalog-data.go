@@ -1,0 +1,130 @@
+package data
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/sweetrpg/common.go/logging"
+	"github.com/sweetrpg/mongodb.go/database"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+// A record claim is exclusive over a whole record, where a review claim covers one version. A
+// caller that overwrites files shared by a record's versions, such as a volume's live images,
+// takes it first, validates under it, copies, writes, and releases it. That holds for single,
+// bundle, and combined accepts and for an editor's direct finalize.
+//
+// It is advisory: the accept and update functions don't check it, so every such caller must.
+
+const recordClaimCollection = "record_claims"
+
+// RecordClaimLease is how long a record claim lasts without renewal. A holder that crashes
+// blocks the record no longer than this; a holder that may run longer renews, and must stop if
+// renewal fails. A review claim left on a version is separate and stays until cancelled.
+const RecordClaimLease = 5 * time.Minute
+
+type recordClaim struct {
+	ID        string    `bson:"_id"`
+	Token     string    `bson:"token"`
+	By        string    `bson:"by"`
+	ExpiresAt time.Time `bson:"expires_at"`
+}
+
+func recordClaimID(entityType, recordID string) (string, error) {
+	if _, ok := reviewCollections[entityType]; !ok {
+		return "", fmt.Errorf("unknown entity type %q", entityType)
+	}
+	if recordID == "" {
+		return "", errors.New("a record id is required")
+	}
+	return entityType + "/" + recordID, nil
+}
+
+// ClaimRecord claims a record and returns the claim's token. While another holder's lease runs
+// it is ErrReviewInProgress. Under ContextWithClaim the claim takes that token, so a resumed
+// holder gets its own claim back.
+func ClaimRecord(c context.Context, entityType, recordID, by string) (string, error) {
+	id, err := recordClaimID(entityType, recordID)
+	if err != nil {
+		return "", err
+	}
+	token := heldClaim(c)
+	if token == "" {
+		token = primitive.NewObjectID().Hex()
+	}
+	now := time.Now()
+	// The upsert inserts when there is no claim. A live claim doesn't match the filter, so the
+	// insert collides on _id.
+	_, err = database.Db.Collection(recordClaimCollection).UpdateOne(c,
+		bson.D{{Key: "_id", Value: id}, {Key: "$or", Value: bson.A{
+			bson.D{{Key: "expires_at", Value: bson.D{{Key: "$lte", Value: now}}}},
+			bson.D{{Key: "token", Value: token}},
+		}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "token", Value: token}, {Key: "by", Value: by},
+			{Key: "expires_at", Value: now.Add(RecordClaimLease)}}}},
+		options.Update().SetUpsert(true))
+	if mongo.IsDuplicateKeyError(err) {
+		return "", fmt.Errorf("%s %s: %w", entityType, recordID, ErrReviewInProgress)
+	}
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// RenewRecordClaim restarts the lease. ErrReviewInProgress means the claim is no longer the
+// token's: it expired or was cancelled, and the holder must stop writing.
+func RenewRecordClaim(c context.Context, entityType, recordID, token string) error {
+	id, err := recordClaimID(entityType, recordID)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	res, err := database.Db.Collection(recordClaimCollection).UpdateOne(c,
+		bson.D{{Key: "_id", Value: id}, {Key: "token", Value: token}, {Key: "expires_at", Value: bson.D{{Key: "$gt", Value: now}}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "expires_at", Value: now.Add(RecordClaimLease)}}}})
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return fmt.Errorf("%s %s: %w", entityType, recordID, ErrReviewInProgress)
+	}
+	return nil
+}
+
+// ReleaseRecordClaim releases the token's claim. A claim another holder has since taken is left
+// alone, so releasing late is safe.
+func ReleaseRecordClaim(c context.Context, entityType, recordID, token string) error {
+	id, err := recordClaimID(entityType, recordID)
+	if err != nil {
+		return err
+	}
+	_, err = database.Db.Collection(recordClaimCollection).DeleteOne(c,
+		bson.D{{Key: "_id", Value: id}, {Key: "token", Value: token}})
+	return err
+}
+
+// CancelRecordClaim removes whoever's claim a record holds, and reports whether there was one.
+// The caller must be a reviewer; this layer does not check.
+func CancelRecordClaim(c context.Context, entityType, recordID, cancelledBy string) (bool, error) {
+	id, err := recordClaimID(entityType, recordID)
+	if err != nil {
+		return false, err
+	}
+	var before recordClaim
+	err = database.Db.Collection(recordClaimCollection).FindOneAndDelete(c, bson.D{{Key: "_id", Value: id}}).Decode(&before)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	logging.Logger.Warn("record claim cancelled", "type", entityType, "record", recordID,
+		"cancelled_by", cancelledBy, "held_by", before.By)
+	return true, nil
+}
