@@ -44,7 +44,7 @@ func transitionIn(c context.Context, collection string, ref VersionRef, owner st
 	}
 	filter := append(ref.filter(),
 		bson.E{Key: "state", Value: bson.D{{Key: "$in", Value: states}}},
-		bson.E{Key: "claim", Value: bson.D{{Key: "$exists", Value: false}}})
+		unclaimedOrHeld(c))
 	if owner != "" {
 		filter = append(filter, bson.E{Key: "submitted_by", Value: owner})
 	}
