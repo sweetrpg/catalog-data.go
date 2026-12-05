@@ -67,10 +67,11 @@ func StartBundle(c context.Context, volume VersionRef, entries []EntryRef, recor
 		return "", bundleRefusal(volume, err)
 	}
 	// The record is stored before the entries are claimed, so a crash leaves a bundle that
-	// can be resumed or cancelled.
+	// can be resumed or cancelled. bundle_token ties it to this claim: a record left behind by
+	// a cancelled claim is not a bundle under a later one.
 	_, err = database.Db.Collection(volumeVersionCollection).UpdateOne(c,
 		append(volume.filter(), bson.E{Key: "claim.token", Value: token}),
-		bson.D{{Key: "$set", Value: bson.D{{Key: "accept_record", Value: record}}}})
+		bson.D{{Key: "$set", Value: bson.D{{Key: "accept_record", Value: record}, {Key: "bundle_token", Value: token}}}})
 	for i := 0; err == nil && i < len(entries); i++ {
 		e := entries[i]
 		if err = claimVersionsWith(c, reviewCollections[e.EntityType], []VersionRef{e.VersionRef}, by, token); err != nil {
@@ -78,7 +79,7 @@ func StartBundle(c context.Context, volume VersionRef, entries []EntryRef, recor
 		}
 	}
 	if err != nil {
-		cancelErr := CancelBundle(context.WithoutCancel(c), volume, entries, token)
+		cancelErr := CancelBundle(context.WithoutCancel(c), volume, token)
 		return "", errors.Join(err, cancelErr)
 	}
 	return token, nil
@@ -97,12 +98,13 @@ func bundleRefusal(ref VersionRef, err error) error {
 // GetBundle returns the unfinished bundle accept on a volume version, or ErrNoBundle.
 func GetBundle(c context.Context, volume VersionRef) (*Bundle, error) {
 	var doc struct {
-		Claim  *models.ReviewClaim  `bson:"claim"`
-		Record *models.AcceptRecord `bson:"accept_record"`
+		Claim       *models.ReviewClaim  `bson:"claim"`
+		Record      *models.AcceptRecord `bson:"accept_record"`
+		BundleToken string               `bson:"bundle_token"`
 	}
 	err := database.Db.Collection(volumeVersionCollection).FindOne(c, volume.filter(),
-		options.FindOne().SetProjection(bson.D{{Key: "claim", Value: 1}, {Key: "accept_record", Value: 1}})).Decode(&doc)
-	if errors.Is(err, mongo.ErrNoDocuments) || (err == nil && (doc.Claim == nil || doc.Record == nil)) {
+		options.FindOne().SetProjection(bson.D{{Key: "claim", Value: 1}, {Key: "accept_record", Value: 1}, {Key: "bundle_token", Value: 1}})).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) || (err == nil && (doc.Claim == nil || doc.Record == nil || doc.BundleToken != doc.Claim.Token)) {
 		return nil, ErrNoBundle
 	}
 	if err != nil {
@@ -111,31 +113,45 @@ func GetBundle(c context.Context, volume VersionRef) (*Bundle, error) {
 	return &Bundle{Token: doc.Claim.Token, By: doc.Claim.By, Record: *doc.Record}, nil
 }
 
-// FinishBundle releases a completed bundle's claims, keeping the record on the submission. The
-// volume is released last, so a crash leaves the bundle findable. Safe to repeat.
-func FinishBundle(c context.Context, volume VersionRef, entries []EntryRef, token string) error {
-	for _, e := range entries {
-		if err := releaseClaim(c, reviewCollections[e.EntityType], e.VersionRef, token, nil); err != nil {
-			return err
-		}
+// FinishBundle releases a completed bundle's claims, keeping the record on the submission. Claims
+// are found by token, so a resume needn't know the entries' versions. The volume is released
+// last, so a crash leaves the bundle findable. Safe to repeat.
+func FinishBundle(c context.Context, volume VersionRef, token string) error {
+	if err := releaseEntryClaims(c, volume, token); err != nil {
+		return err
 	}
-	return releaseClaim(c, volumeVersionCollection, volume, token, nil)
+	return releaseVolumeClaim(c, volume, token, bson.D{{Key: "bundle_token", Value: ""}})
 }
 
 // CancelBundle releases the claims and drops the record, for a bundle that hasn't published the
 // volume; the caller decides that. Writes already made to entries stay.
-func CancelBundle(c context.Context, volume VersionRef, entries []EntryRef, token string) error {
-	for _, e := range entries {
-		if err := releaseClaim(c, reviewCollections[e.EntityType], e.VersionRef, token, nil); err != nil {
+func CancelBundle(c context.Context, volume VersionRef, token string) error {
+	if err := releaseEntryClaims(c, volume, token); err != nil {
+		return err
+	}
+	return releaseVolumeClaim(c, volume, token, bson.D{{Key: "bundle_token", Value: ""}, {Key: "accept_record", Value: ""}})
+}
+
+func releaseEntryClaims(c context.Context, volume VersionRef, token string) error {
+	if token == "" {
+		return errors.New("a bundle token is required")
+	}
+	for entityType, collection := range reviewCollections {
+		filter := bson.D{{Key: "claim.token", Value: token}}
+		if entityType == "volume" {
+			filter = append(filter, bson.E{Key: "record_id", Value: bson.D{{Key: "$ne", Value: volume.RecordID}}})
+		}
+		if _, err := database.Db.Collection(collection).UpdateMany(c, filter,
+			bson.D{{Key: "$unset", Value: bson.D{{Key: "claim", Value: ""}}}}); err != nil {
 			return err
 		}
 	}
-	return releaseClaim(c, volumeVersionCollection, volume, token, bson.D{{Key: "accept_record", Value: ""}})
+	return nil
 }
 
-func releaseClaim(c context.Context, collection string, ref VersionRef, token string, alsoUnset bson.D) error {
+func releaseVolumeClaim(c context.Context, volume VersionRef, token string, alsoUnset bson.D) error {
 	unset := append(bson.D{{Key: "claim", Value: ""}}, alsoUnset...)
-	_, err := database.Db.Collection(collection).UpdateOne(c,
-		append(ref.filter(), bson.E{Key: "claim.token", Value: token}), bson.D{{Key: "$unset", Value: unset}})
+	_, err := database.Db.Collection(volumeVersionCollection).UpdateOne(c,
+		append(volume.filter(), bson.E{Key: "claim.token", Value: token}), bson.D{{Key: "$unset", Value: unset}})
 	return err
 }

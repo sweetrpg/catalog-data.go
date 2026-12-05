@@ -35,7 +35,7 @@ func (s *PendingQueriesTestSuite) TestABundleHoldsItsVersionsForItsTokenOnly() {
 	_, err = GetBundle(ctx, volume)
 	require.NoError(t, err, "accepting an entry keeps the volume's claim")
 
-	require.NoError(t, FinishBundle(ctx, volume, entries, token))
+	require.NoError(t, FinishBundle(ctx, volume, token))
 	_, err = GetBundle(ctx, volume)
 	require.ErrorIs(t, err, ErrNoBundle)
 }
@@ -54,4 +54,39 @@ func (s *PendingQueriesTestSuite) TestABundleThatCannotClaimEverythingClaimsNoth
 	_, err = GetBundle(ctx, volume)
 	require.ErrorIs(t, err, ErrNoBundle)
 	require.NoError(t, WithdrawSubmission(ctx, "volume", *volumeID, 1, "alice"))
+}
+
+func (s *PendingQueriesTestSuite) TestAnEntryReturnedInABundleCannotBeResubmittedUntilItEnds() {
+	t, ctx := s.T(), s.T().Context()
+	publisher := s.pendingPublisher("Returned", "alice")
+	volumeID, err := AddPendingVolume(ctx, &vo.VolumeVO{Title: "Bundle"}, "alice", nil, nil)
+	require.NoError(t, err)
+	volume := VersionRef{*volumeID, 1}
+	token, err := StartBundle(ctx, volume, []EntryRef{{"publisher", VersionRef{publisher, 1}}}, models.AcceptRecord{}, "rev")
+	require.NoError(t, err)
+	require.NoError(t, ReturnSubmission(ContextWithClaim(ctx, token), "publisher", publisher, 1, "rev", nil))
+
+	_, err = ResubmitSubmission(ctx, "publisher", publisher, 1, "alice", nil)
+	require.ErrorIs(t, err, ErrReviewInProgress)
+
+	require.NoError(t, CancelBundle(ctx, volume, token))
+	_, err = ResubmitSubmission(ctx, "publisher", publisher, 1, "alice", nil)
+	require.NoError(t, err)
+}
+
+func (s *PendingQueriesTestSuite) TestARecordFromACancelledClaimIsNotALaterBundle() {
+	t, ctx := s.T(), s.T().Context()
+	volumeID, err := AddPendingVolume(ctx, &vo.VolumeVO{Title: "Bundle"}, "alice", nil, nil)
+	require.NoError(t, err)
+	volume := VersionRef{*volumeID, 1}
+	_, err = StartBundle(ctx, volume, nil, models.AcceptRecord{}, "rev")
+	require.NoError(t, err)
+	_, err = CancelReviewClaim(ctx, "volume", *volumeID, 1, "other")
+	require.NoError(t, err)
+	_, err = claimVersions(ctx, volumeVersionCollection, []VersionRef{volume}, "other")
+	require.NoError(t, err)
+
+	_, err = GetBundle(ctx, volume)
+
+	require.ErrorIs(t, err, ErrNoBundle)
 }
