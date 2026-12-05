@@ -109,12 +109,22 @@ func releaseClaims(c context.Context, collection string, refs []VersionRef, toke
 // checks (and the repeat-safe first-publication resume) still run.
 func claimForReview(c context.Context, collection, id string, version int, by string) (release func(), err error) {
 	refs := []VersionRef{{RecordID: id, Version: version}}
-	token, err := claimVersions(c, collection, refs, by)
+	held := heldClaim(c)
+	token := held
+	if held == "" {
+		token, err = claimVersions(c, collection, refs, by)
+	} else {
+		err = claimVersionsWith(c, collection, refs, by, held)
+	}
 	if errors.Is(err, errNotClaimable) || errors.Is(err, errClaimMissing) {
 		return func() {}, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	// A bundle's claim outlives the single review; FinishBundle releases it.
+	if held != "" {
+		return func() {}, nil
 	}
 	return func() { releaseClaims(context.WithoutCancel(c), collection, refs, token) }, nil
 }
