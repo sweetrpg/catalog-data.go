@@ -23,7 +23,7 @@ var reservedResubmitFields = map[string]bool{
 	"_id": true, "record_id": true, "version": true, "state": true, "base_version": true,
 	"submitted_by": true, "submitted_at": true, "submission_id": true, "reviewed_by": true,
 	"reviewed_at": true, "review_note": true, "resulting_version": true, "claim": true,
-	"base_credits": true, "accept_record": true, "resubmitted_from": true, "resubmitted_to": true,
+	"base_credits": true, "accept_record": true, "bundle_token": true, "resubmitted_from": true, "resubmitted_to": true,
 }
 
 // transition moves one version from any of fromStates to toState with one conditional write, so
@@ -44,7 +44,7 @@ func transitionIn(c context.Context, collection string, ref VersionRef, owner st
 	}
 	filter := append(ref.filter(),
 		bson.E{Key: "state", Value: bson.D{{Key: "$in", Value: states}}},
-		bson.E{Key: "claim", Value: bson.D{{Key: "$exists", Value: false}}})
+		unclaimedOrHeld(c))
 	if owner != "" {
 		filter = append(filter, bson.E{Key: "submitted_by", Value: owner})
 	}
@@ -192,6 +192,11 @@ func ResubmitSubmission(c context.Context, entityType, recordID string, version 
 		sid = fmt.Sprint(old["_id"])
 	}
 
+	// A claimed submission, even a returned one mid-bundle, belongs to its review.
+	if old["claim"] != nil {
+		return 0, fmt.Errorf("%s version %d: %w", recordID, version, ErrReviewInProgress)
+	}
+
 	v, found, err := resubmitSibling(c, coll, recordID, version)
 	if err != nil {
 		return 0, err
@@ -297,7 +302,8 @@ func reserveResubmitVersion(c context.Context, coll *mongo.Collection, ref Versi
 	next = max(next, top.To+1)
 	res, err := coll.UpdateOne(c, append(ref.filter(),
 		bson.E{Key: "state", Value: string(models.VersionStateReturned)},
-		bson.E{Key: "resubmitted_to", Value: bson.D{{Key: "$exists", Value: false}}}),
+		bson.E{Key: "resubmitted_to", Value: bson.D{{Key: "$exists", Value: false}}},
+		bson.E{Key: "claim", Value: bson.D{{Key: "$exists", Value: false}}}),
 		bson.D{{Key: "$set", Value: bson.D{{Key: "resubmitted_to", Value: next}}}})
 	if err != nil {
 		return 0, err
@@ -306,10 +312,14 @@ func reserveResubmitVersion(c context.Context, coll *mongo.Collection, ref Versi
 		return next, nil
 	}
 	var cur struct {
-		To *int `bson:"resubmitted_to"`
+		To    *int                `bson:"resubmitted_to"`
+		Claim *models.ReviewClaim `bson:"claim"`
 	}
 	if err := coll.FindOne(c, ref.filter()).Decode(&cur); err != nil {
 		return 0, err
+	}
+	if cur.Claim != nil {
+		return 0, fmt.Errorf("%s version %d: %w", ref.RecordID, ref.Version, ErrReviewInProgress)
 	}
 	if cur.To == nil {
 		return 0, fmt.Errorf("%s version %d: %w", ref.RecordID, ref.Version, ErrWrongState)
@@ -334,7 +344,7 @@ func insertResubmission(c context.Context, coll *mongo.Collection, old bson.M, s
 	for k, v := range old {
 		fresh[k] = v
 	}
-	for _, k := range []string{"reviewed_by", "reviewed_at", "review_note", "resulting_version", "claim", "accept_record", "resubmitted_to"} {
+	for _, k := range []string{"reviewed_by", "reviewed_at", "review_note", "resulting_version", "claim", "accept_record", "bundle_token", "resubmitted_to"} {
 		delete(fresh, k)
 	}
 	for k, v := range changes {

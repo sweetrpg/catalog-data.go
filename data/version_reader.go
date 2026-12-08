@@ -62,5 +62,6 @@ func (r VersionReader) redactVolume(v *vo.VolumeVersionVO) {
 	if !r.owns(v.SubmittedBy) {
 		v.SubmittedBy, v.ReviewNote, v.SubmissionID = "", nil, ""
 		v.StagedCoverAssetId, v.StagedSampleAssetIds = nil, nil
+		v.PendingCredits = nil
 	}
 }

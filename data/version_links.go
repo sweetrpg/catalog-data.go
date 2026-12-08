@@ -1,0 +1,30 @@
+package data
+
+import "context"
+
+// StoredVolumeLinks are the ids a volume version stores. Version reads resolve publishers,
+// studios, and licenses and leave out unpublished ones, so they can't show what an accept would
+// link.
+type StoredVolumeLinks struct {
+	PublisherIDs, StudioIDs, LicenseIDs []string
+	// PendingPersonIDs are the people the version's pending credits name.
+	PendingPersonIDs []string
+}
+
+// VolumeVersionLinks returns what a version stores, or nil if there is no such version. It checks
+// no reader: it is for a service deciding whether an accept is allowed, not for returning to users.
+func VolumeVersionLinks(c context.Context, id string, version int) (*StoredVolumeLinks, error) {
+	v, err := getVolumeVersion(c, id, version)
+	if err != nil || v == nil {
+		return nil, err
+	}
+	links := &StoredVolumeLinks{PublisherIDs: v.PublisherIds, StudioIDs: v.StudioIds, LicenseIDs: v.LicenseIds}
+	seen := map[string]bool{}
+	for _, credit := range v.PendingCredits {
+		if !seen[credit.PersonID] {
+			seen[credit.PersonID] = true
+			links.PendingPersonIDs = append(links.PendingPersonIDs, credit.PersonID)
+		}
+	}
+	return links, nil
+}

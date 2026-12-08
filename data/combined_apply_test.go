@@ -360,3 +360,52 @@ func (s *FirstPublicationTestSuite) TestAPromotedReviewThatCrashedAfterGoingLive
 		assert.Equal(s.T(), int64(0), s.planCount(id))
 	})
 }
+
+func (s *FirstPublicationTestSuite) TestAnInterruptedReviewResumesUnderTheRecordClaim() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		_, err := ClaimRecordForResume(ctx, typ.name, id, "rev")
+		require.ErrorIs(s.T(), err, ErrNoCombinedPlan)
+
+		s.twoEdits(typ, id)
+		original, err := ClaimRecord(ctx, typ.name, id, "rev")
+		require.NoError(s.T(), err)
+		s.crashAt("planned")
+		_, err = ApplyCombinedReview(ContextWithClaim(ctx, original), typ.name, id, s.reviewRequest(1, 2, 3))
+		require.ErrorIs(s.T(), err, errCrash)
+
+		_, err = ClaimRecordForResume(ctx, typ.name, id, "other")
+		require.ErrorIs(s.T(), err, ErrReviewInProgress, "the original lease still runs")
+		require.NoError(s.T(), ReleaseRecordClaim(ctx, typ.name, id, original))
+		token, err := ClaimRecordForResume(ctx, typ.name, id, "other")
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), original, token)
+		_, err = ClaimRecordForResume(ctx, typ.name, id, "third")
+		require.ErrorIs(s.T(), err, ErrReviewInProgress, "one resumer at a time")
+
+		res, err := ResumeCombinedReview(ctx, typ.name, id)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), 4, res.Version)
+		require.NoError(s.T(), ReleaseRecordClaim(ctx, typ.name, id, token))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestACombinedReviewHonorsTheRecordClaim() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		s.twoEdits(typ, id)
+		token, err := ClaimRecord(ctx, typ.name, id, "rev")
+		require.NoError(s.T(), err)
+		before := s.docCount(typ, id)
+
+		_, err = ApplyCombinedReview(ctx, typ.name, id, s.reviewRequest(1, 2, 3))
+		require.ErrorIs(s.T(), err, ErrReviewInProgress)
+		assert.Equal(s.T(), int64(0), s.planCount(id))
+		assert.Equal(s.T(), before, s.docCount(typ, id), "the derived version is removed")
+
+		res, err := ApplyCombinedReview(ContextWithClaim(ctx, token), typ.name, id, s.reviewRequest(1, 2, 3))
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), 4, res.Version)
+		require.NoError(s.T(), ReleaseRecordClaim(ctx, typ.name, id, token))
+	})
+}
