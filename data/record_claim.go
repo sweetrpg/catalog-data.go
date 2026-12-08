@@ -50,22 +50,43 @@ func recordClaimID(entityType, recordID string) (string, error) {
 // it is ErrReviewInProgress. Under ContextWithClaim the claim takes that token, so a resumed
 // holder gets its own claim back.
 func ClaimRecord(c context.Context, entityType, recordID, by string) (string, error) {
-	id, err := recordClaimID(entityType, recordID)
-	if err != nil {
+	if _, err := recordClaimID(entityType, recordID); err != nil {
 		return "", err
 	}
 	token := heldClaim(c)
 	if token == "" {
 		token = primitive.NewObjectID().Hex()
 	}
-	now := time.Now()
-	// The upsert inserts when there is no claim. A live claim doesn't match the filter, so the
-	// insert collides on _id.
-	_, err = database.Db.Collection(recordClaimCollection).UpdateOne(c,
-		bson.D{{Key: "_id", Value: id}, {Key: "$or", Value: bson.A{
-			bson.D{{Key: "expires_at", Value: bson.D{{Key: "$lte", Value: now}}}},
-			bson.D{{Key: "token", Value: token}},
-		}}},
+	return takeRecordClaim(c, entityType, recordID, by, token, bson.E{Key: "$or", Value: bson.A{
+		bson.D{{Key: "expires_at", Value: bson.D{{Key: "$lte", Value: time.Now()}}}},
+		bson.D{{Key: "token", Value: token}},
+	}})
+}
+
+// ClaimRecordForResume claims a record whose combined review was interrupted, under the stored
+// plan's token, so the caller can copy files before ResumeCombinedReview. Release or renew with
+// the returned token. Unlike ClaimRecord it never joins a live lease, even one under that token:
+// the original caller or another resumer may still be writing, so it is ErrReviewInProgress
+// until the lease ends. With no plan it is ErrNoCombinedPlan.
+func ClaimRecordForResume(c context.Context, entityType, recordID, by string) (string, error) {
+	if _, err := recordClaimID(entityType, recordID); err != nil {
+		return "", err
+	}
+	plan, _, err := findPlan(c, entityType, recordID)
+	if err != nil {
+		return "", err
+	}
+	return takeRecordClaim(c, entityType, recordID, by, plan.ClaimToken,
+		bson.E{Key: "expires_at", Value: bson.D{{Key: "$lte", Value: time.Now()}}})
+}
+
+// takeRecordClaim writes the claim if there is none or the one there matches takeable.
+func takeRecordClaim(c context.Context, entityType, recordID, by, token string, takeable bson.E) (string, error) {
+	id, now := entityType+"/"+recordID, time.Now()
+	// The upsert inserts when there is no claim. A claim that isn't takeable doesn't match the
+	// filter, so the insert collides on _id.
+	_, err := database.Db.Collection(recordClaimCollection).UpdateOne(c,
+		bson.D{{Key: "_id", Value: id}, takeable},
 		bson.D{{Key: "$set", Value: bson.D{{Key: "token", Value: token}, {Key: "by", Value: by},
 			{Key: "expires_at", Value: now.Add(RecordClaimLease)}}}},
 		options.Update().SetUpsert(true))
