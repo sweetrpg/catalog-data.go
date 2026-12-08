@@ -1,4 +1,21 @@
 
+## 0.25.0 - 2026-12-08
+
+### Added
+- Store credits on a pending new volume
+- Read a volume version's stored link ids
+- Claim and record a bundle accept
+- Claim a whole record with a lease
+- Exclude record claims and combined reviews
+
+
+### Fixed
+- Return a volume version's pending credits
+- Claimed submissions can't be resubmitted; release bundles by token
+- Claim a record to resume an interrupted combined review
+
+
+
 ## 0.24.0 - 2026-12-04
 
 ### Added
