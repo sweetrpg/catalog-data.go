@@ -50,11 +50,16 @@ func claimVersions(c context.Context, collection string, refs []VersionRef, by s
 // claimVersionsWith is claimVersions with the token chosen by the caller, so it can be stored
 // before the claims are taken and a crash can't lose it.
 func claimVersionsWith(c context.Context, collection string, refs []VersionRef, by, token string) error {
+	return claimStatesWith(c, collection, refs, by, token, models.VersionStateSubmitted)
+}
+
+// claimStatesWith is claimVersionsWith for versions in any of states.
+func claimStatesWith(c context.Context, collection string, refs []VersionRef, by, token string, states ...models.VersionState) error {
 	claim := bson.D{{Key: "by", Value: by}, {Key: "token", Value: token}, {Key: "at", Value: time.Now()}}
 	for i, ref := range refs {
 		// A claim already held under this token is ours, from a repeat or a resume.
 		filter := append(ref.filter(),
-			bson.E{Key: "state", Value: string(models.VersionStateSubmitted)},
+			bson.E{Key: "state", Value: bson.D{{Key: "$in", Value: states}}},
 			bson.E{Key: "$or", Value: bson.A{
 				bson.D{{Key: "claim", Value: bson.D{{Key: "$exists", Value: false}}}},
 				bson.D{{Key: "claim.token", Value: token}},
@@ -116,6 +121,14 @@ func claimForReview(c context.Context, collection, id string, version int, by st
 	} else {
 		err = claimVersionsWith(c, collection, refs, by, held)
 	}
+	// A bundle repeating its own step finds the version it claimed no longer submitted. Let the
+	// caller's resume checks run.
+	if held != "" && errors.Is(err, ErrReviewInProgress) {
+		var owned bool
+		if owned, err = holdsClaim(c, collection, refs[0], held, err); owned {
+			return func() {}, nil
+		}
+	}
 	if errors.Is(err, errNotClaimable) || errors.Is(err, errClaimMissing) {
 		return func() {}, nil
 	}
@@ -127,6 +140,18 @@ func claimForReview(c context.Context, collection, id string, version int, by st
 		return func() {}, nil
 	}
 	return func() { releaseClaims(context.WithoutCancel(c), collection, refs, token) }, nil
+}
+
+// holdsClaim reports whether token holds ref's claim; if not, it returns refusal.
+func holdsClaim(c context.Context, collection string, ref VersionRef, token string, refusal error) (bool, error) {
+	n, err := database.Db.Collection(collection).CountDocuments(c, append(ref.filter(), bson.E{Key: "claim.token", Value: token}))
+	if err != nil {
+		return false, err
+	}
+	if n == 1 {
+		return true, nil
+	}
+	return false, refusal
 }
 
 // withdrawUnclaimed sets a submitted, unclaimed version to withdrawn if submitter owns it, with

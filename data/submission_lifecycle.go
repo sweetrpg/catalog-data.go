@@ -86,6 +86,18 @@ func ReturnSubmission(c context.Context, entityType, recordID string, version in
 	})
 }
 
+// RemoveReturnedSubmission is a reviewer's reject-and-remove of a version already returned to its
+// submitter: it becomes rejected, which frees its slot. Under ContextWithClaim it acts for the
+// bundle holding the claim.
+func RemoveReturnedSubmission(c context.Context, entityType, recordID string, version int, reviewedBy string, note *string) error {
+	return transition(c, entityType, VersionRef{recordID, version}, "", []models.VersionState{models.VersionStateReturned}, bson.D{
+		{Key: "state", Value: string(models.VersionStateRejected)},
+		{Key: "reviewed_by", Value: reviewedBy},
+		{Key: "reviewed_at", Value: time.Now()},
+		{Key: "review_note", Value: note},
+	})
+}
+
 // PullBackSubmission lets a submitter take their own submitted version out of review to revise it.
 // It becomes returned and keeps its slot; only WithdrawSubmission frees it.
 func PullBackSubmission(c context.Context, entityType, recordID string, version int, submitter string) error {
