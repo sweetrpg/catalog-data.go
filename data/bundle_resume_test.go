@@ -74,3 +74,26 @@ func (s *PendingQueriesTestSuite) TestABundleResumesAnEditWhosePointerNeverMoved
 	require.NoError(t, err)
 	require.Equal(t, "After", got.Title)
 }
+
+func (s *PendingQueriesTestSuite) TestUnfinishedBundlesStayListedAfterTheVolumeLeavesReview() {
+	t, ctx := s.T(), s.T().Context()
+	volumeID, err := AddPendingVolume(ctx, &vo.VolumeVO{Title: "Unfinished"}, "alice", nil, nil)
+	require.NoError(t, err)
+	volume := VersionRef{*volumeID, 1}
+	record := models.AcceptRecord{Decisions: []models.AcceptDecision{{EntryType: "volume", EntryID: *volumeID, Decision: "reject_return"}}}
+	token, err := StartBundle(ctx, volume, nil, record, "rev")
+	require.NoError(t, err)
+	require.NoError(t, ReturnSubmission(ContextWithClaim(ctx, token), "volume", *volumeID, 1, "rev", nil))
+
+	listed, total, err := ListUnfinishedBundles(ctx, 0, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	require.Equal(t, volume, listed[0].VersionRef)
+	require.Equal(t, models.VersionStateReturned, listed[0].State)
+	require.Equal(t, record, listed[0].Record)
+
+	require.NoError(t, FinishBundle(ctx, volume, token))
+	_, total, err = ListUnfinishedBundles(ctx, 0, 0)
+	require.NoError(t, err)
+	require.Zero(t, total)
+}
