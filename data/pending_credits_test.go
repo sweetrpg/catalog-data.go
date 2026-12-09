@@ -54,6 +54,7 @@ func (s *PendingQueriesTestSuite) TestASubmittedEditStoresItsCreditsAndTheirBase
 			links, err := VolumeVersionLinks(ctx, *id, created.Version)
 			require.NoError(t, err)
 			require.Equal(t, tc.changed, links.CreditsChanged)
+			require.Empty(t, links.PendingPersonIDs, "credits already held aren't additions")
 		})
 	}
 }
