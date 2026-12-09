@@ -1,4 +1,11 @@
 
+## 0.25.1 - 2026-12-09
+
+### Fixed
+- Let a bundle resume its own steps and remove a returned entry
+
+
+
 ## 0.25.0 - 2026-12-08
 
 ### Added
