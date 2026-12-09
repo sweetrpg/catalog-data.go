@@ -85,15 +85,23 @@ func (s *PendingQueriesTestSuite) TestUnfinishedBundlesStayListedAfterTheVolumeL
 	require.NoError(t, err)
 	require.NoError(t, ReturnSubmission(ContextWithClaim(ctx, token), "volume", *volumeID, 1, "rev", nil))
 
-	listed, total, err := ListUnfinishedBundles(ctx, 0, 0)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, total)
-	require.Equal(t, volume, listed[0].VersionRef)
-	require.Equal(t, models.VersionStateReturned, listed[0].State)
-	require.Equal(t, record, listed[0].Record)
+	// Other tests leave plans behind, so look for this one.
+	find := func() *UnfinishedBundle {
+		listed, total, err := ListUnfinishedBundles(ctx, 0, maxPendingPageSize)
+		require.NoError(t, err)
+		require.EqualValues(t, len(listed), total)
+		for _, b := range listed {
+			if b.VersionRef == volume {
+				return b
+			}
+		}
+		return nil
+	}
+	listed := find()
+	require.NotNil(t, listed)
+	require.Equal(t, models.VersionStateReturned, listed.State)
+	require.Equal(t, record, listed.Record)
 
 	require.NoError(t, FinishBundle(ctx, volume, token))
-	_, total, err = ListUnfinishedBundles(ctx, 0, 0)
-	require.NoError(t, err)
-	require.Zero(t, total)
+	require.Nil(t, find())
 }
