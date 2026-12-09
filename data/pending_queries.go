@@ -269,6 +269,10 @@ func ensureVolumePendingIndexes(c context.Context) error {
 	if err := ensurePendingListIndexes(c, volumeVersionCollection, "volumes"); err != nil {
 		return err
 	}
+	if _, err := coll.Indexes().CreateOne(c, mongo.IndexModel{Keys: bson.D{{Key: "bundle_token", Value: 1}},
+		Options: options.Index().SetSparse(true)}); err != nil {
+		return fmt.Errorf("volumes: create bundle_token index: %w", err)
+	}
 	for _, field := range volumeReferenceFields {
 		if _, err := coll.Indexes().CreateOne(c, mongo.IndexModel{Keys: bson.D{{Key: field, Value: 1}}}); err != nil {
 			return fmt.Errorf("volumes: create %s index: %w", field, err)

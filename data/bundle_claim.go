@@ -115,6 +115,51 @@ func GetBundle(c context.Context, volume VersionRef) (*Bundle, error) {
 	return &Bundle{Token: doc.Claim.Token, By: doc.Claim.By, Record: *doc.Record}, nil
 }
 
+// UnfinishedBundle is a bundle accept or rejection that still holds its claims.
+type UnfinishedBundle struct {
+	VersionRef
+	State models.VersionState
+	Bundle
+}
+
+// ListUnfinishedBundles pages the volume submissions holding an unfinished plan, oldest claim
+// first, whatever their state: a rejection leaves review before it finishes. Reviewers only; the
+// caller checks.
+func ListUnfinishedBundles(c context.Context, start int64, limit int) ([]*UnfinishedBundle, int64, error) {
+	// A token that no longer matches the claim was left by a cancelled claim.
+	filter := bson.D{
+		{Key: "bundle_token", Value: bson.D{{Key: "$exists", Value: true}}},
+		{Key: "$expr", Value: bson.D{{Key: "$eq", Value: bson.A{"$bundle_token", "$claim.token"}}}},
+	}
+	start, limit = pageWindow(start, limit)
+	collection := database.Db.Collection(volumeVersionCollection)
+	total, err := collection.CountDocuments(c, filter)
+	if err != nil {
+		return nil, 0, err
+	}
+	cur, err := collection.Find(c, filter, options.Find().
+		SetSort(bson.D{{Key: "claim.at", Value: 1}, {Key: "_id", Value: 1}}).SetSkip(start).SetLimit(int64(limit)))
+	if err != nil {
+		return nil, 0, err
+	}
+	var docs []struct {
+		RecordID string              `bson:"record_id"`
+		Version  int                 `bson:"version"`
+		State    models.VersionState `bson:"state"`
+		Claim    models.ReviewClaim  `bson:"claim"`
+		Record   models.AcceptRecord `bson:"accept_record"`
+	}
+	if err := cur.All(c, &docs); err != nil {
+		return nil, 0, err
+	}
+	out := make([]*UnfinishedBundle, 0, len(docs))
+	for _, d := range docs {
+		out = append(out, &UnfinishedBundle{VersionRef: VersionRef{RecordID: d.RecordID, Version: d.Version}, State: d.State,
+			Bundle: Bundle{Token: d.Claim.Token, By: d.Claim.By, Record: d.Record}})
+	}
+	return out, total, nil
+}
+
 // FinishBundle releases a completed bundle's claims, keeping the record on the submission. Claims
 // are found by token, so a resume needn't know the entries' versions. The volume is released
 // last, so a crash leaves the bundle findable. Safe to repeat.
