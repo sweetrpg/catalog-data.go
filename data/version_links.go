@@ -9,6 +9,9 @@ type StoredVolumeLinks struct {
 	PublisherIDs, StudioIDs, LicenseIDs []string
 	// PendingPersonIDs are the people the version's pending credits name.
 	PendingPersonIDs []string
+	// CreditsChanged is set when an edit's pending credits differ from its base, which includes
+	// removing them all. Only then does an accept apply them.
+	CreditsChanged bool
 }
 
 // VolumeVersionLinks returns what a version stores, or nil if there is no such version. It checks
@@ -18,7 +21,8 @@ func VolumeVersionLinks(c context.Context, id string, version int) (*StoredVolum
 	if err != nil || v == nil {
 		return nil, err
 	}
-	links := &StoredVolumeLinks{PublisherIDs: v.PublisherIds, StudioIDs: v.StudioIds, LicenseIDs: v.LicenseIds}
+	links := &StoredVolumeLinks{PublisherIDs: v.PublisherIds, StudioIDs: v.StudioIds, LicenseIDs: v.LicenseIds,
+		CreditsChanged: v.BaseVersion != nil && !sameCredits(v.PendingCredits, v.BaseCredits)}
 	seen := map[string]bool{}
 	for _, credit := range v.PendingCredits {
 		if !seen[credit.PersonID] {
