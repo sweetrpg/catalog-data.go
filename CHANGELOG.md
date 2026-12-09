@@ -1,6 +1,9 @@
 
 ## 0.26.0 - 2026-12-09
 
+
+## 0.26.0 - 2026-12-09
+
 ### Added
 - List unfinished bundle plans
 
