@@ -54,8 +54,8 @@ func unclaimedOrHeld(c context.Context) bson.E {
 }
 
 // StartBundle claims the volume submission and every entry, or nothing, and stores record on the
-// submission. A version claimed elsewhere is ErrReviewInProgress; one that isn't submitted is
-// ErrWrongState.
+// submission. A version claimed elsewhere is ErrReviewInProgress. The volume must be submitted,
+// and each entry submitted or returned; otherwise it is ErrWrongState.
 func StartBundle(c context.Context, volume VersionRef, entries []EntryRef, record models.AcceptRecord, by string) (string, error) {
 	for _, e := range entries {
 		if _, ok := reviewCollections[e.EntityType]; !ok {
@@ -74,7 +74,9 @@ func StartBundle(c context.Context, volume VersionRef, entries []EntryRef, recor
 		bson.D{{Key: "$set", Value: bson.D{{Key: "accept_record", Value: record}, {Key: "bundle_token", Value: token}}}})
 	for i := 0; err == nil && i < len(entries); i++ {
 		e := entries[i]
-		if err = claimVersionsWith(c, reviewCollections[e.EntityType], []VersionRef{e.VersionRef}, by, token); err != nil {
+		// A returned entry is claimed too, so its owner can't resubmit it while it is removed.
+		if err = claimStatesWith(c, reviewCollections[e.EntityType], []VersionRef{e.VersionRef}, by, token,
+			models.VersionStateSubmitted, models.VersionStateReturned); err != nil {
 			err = bundleRefusal(e.VersionRef, err)
 		}
 	}
