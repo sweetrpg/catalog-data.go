@@ -1,4 +1,11 @@
 
+## 0.27.2 - 2026-12-10
+
+### Fixed
+- Tag releases on push to master
+
+
+
 ## 0.27.1 - 2026-12-10
 
 ### Fixed
