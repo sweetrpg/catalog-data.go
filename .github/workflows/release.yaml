@@ -2,6 +2,7 @@ name: Release
 
 permissions:
   contents: write
+  id-token: write
 
 on:
   push:
@@ -16,7 +17,7 @@ on:
 
 jobs:
   release:
-    uses: sweetrpg/github-actions/.github/workflows/go-release.yaml@master
+    uses: sweetrpg/github-actions/.github/workflows/go-release.yaml@ci/release-environment
     with:
       tag: ${{ inputs.tag }}
       mongodb-version: "8.0"

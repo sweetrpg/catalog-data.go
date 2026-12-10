@@ -94,7 +94,30 @@ func CreateSubmittedVolumeVersionWithStagedAssets(c context.Context, id string, 
 	return createVolumeVersion(c, id, volume, models.VersionStateSubmitted, submittedBy, time.Now(), stagedCoverAssetId, stagedSampleAssetIds)
 }
 
-func createVolumeVersion(c context.Context, id string, volume *vo.VolumeVO, state models.VersionState, submittedBy string, submittedAt time.Time, stagedCoverAssetId *string, stagedSampleAssetIds []string) (*vo.VolumeVersionVO, error) {
+// CreateSubmittedVolumeEdit is a submitter's edit of a volume, with its credits held on the
+// version until it is accepted. The credits the volume has now are stored as the base, so a
+// review can tell a removal from a credit added later. A nil credits proposes no credit change.
+func CreateSubmittedVolumeEdit(c context.Context, id string, volume *vo.VolumeVO, submittedBy string, stagedCoverAssetId *string, stagedSampleAssetIds []string, credits *[]models.Credit) (*vo.VolumeVersionVO, error) {
+	contributions, err := QueryContributionsByVolume(c, id)
+	if err != nil {
+		return nil, err
+	}
+	var base []models.Credit
+	for _, contribution := range contributions {
+		// A credit whose person no longer reads as published is left alone, here and at accept.
+		if contribution.Person != nil {
+			base = append(base, models.Credit{PersonID: contribution.Person.ID, Role: contribution.Role})
+		}
+	}
+	pending := base
+	if credits != nil {
+		pending = *credits
+	}
+	return createVolumeVersion(c, id, volume, models.VersionStateSubmitted, submittedBy, time.Now(), stagedCoverAssetId, stagedSampleAssetIds,
+		func(v *models.VolumeVersion) { v.BaseCredits, v.PendingCredits = base, pending })
+}
+
+func createVolumeVersion(c context.Context, id string, volume *vo.VolumeVO, state models.VersionState, submittedBy string, submittedAt time.Time, stagedCoverAssetId *string, stagedSampleAssetIds []string, adjust ...func(*models.VolumeVersion)) (*vo.VolumeVersionVO, error) {
 	meta, err := getVolumeMeta(c, id)
 	if err != nil {
 		logging.Logger.Error("Error while looking up VolumeMeta for update", "id", id, "error", err)
@@ -131,6 +154,9 @@ func createVolumeVersion(c context.Context, id string, volume *vo.VolumeVO, stat
 	}
 	newVersion.StagedCoverAssetId = stagedCoverAssetId
 	newVersion.StagedSampleAssetIds = stagedSampleAssetIds
+	for _, apply := range adjust {
+		apply(&newVersion)
+	}
 
 	if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, newVersion); err != nil {
 		logging.Logger.Error("Error while inserting VolumeVersion object", "error", err)
