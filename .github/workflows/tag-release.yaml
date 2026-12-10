@@ -1,15 +1,15 @@
 name: Tag Release
 
 on:
-  # Base-branch context: a pull_request run uses refs/pull/N/merge, which the release environment refuses.
-  pull_request_target:
-    types: [closed]
+  # pull_request_target is blocked by default on public repos (2026-12-02); tag on the master push instead.
+  push:
     branches:
       - master
 
 permissions:
   contents: write
   id-token: write
+  pull-requests: read
 
 jobs:
   tag-release:
