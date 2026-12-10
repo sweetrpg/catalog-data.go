@@ -1,7 +1,7 @@
 name: Tag Release
 
 on:
-  # pull_request_target: a pull_request run sees refs/pull/N/merge, which the release environment policy refuses.
+  # Base-branch context: a pull_request run uses refs/pull/N/merge, which the release environment refuses.
   pull_request_target:
     types: [closed]
     branches:
