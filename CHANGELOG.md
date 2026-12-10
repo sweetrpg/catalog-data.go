@@ -1,4 +1,17 @@
 
+## 0.27.0 - 2026-12-10
+
+### Added
+- Hold a submitted volume edit's credits and their base
+- Report whether a submitted edit changes credits
+- List only the people a submitted edit adds
+
+
+### Documentation
+- Say which version CreditsChanged is read from
+
+
+
 ## 0.26.0 - 2026-12-09
 
 ### Added
