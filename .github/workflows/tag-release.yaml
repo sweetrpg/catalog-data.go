@@ -1,7 +1,8 @@
 name: Tag Release
 
 on:
-  pull_request:
+  # pull_request_target: a pull_request run sees refs/pull/N/merge, which the release environment policy refuses.
+  pull_request_target:
     types: [closed]
     branches:
       - master
