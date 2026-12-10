@@ -30,6 +30,12 @@ func storedPlan(c context.Context, ct combinedType, entityType, recordID string,
 			return nil, err
 		}
 	}
+	if entityType == "volume" {
+		list := res.Result[creditsField]
+		if plan.CreditsChanged = !sameList(cp.in.Current[creditsField], list); plan.CreditsChanged && list != nil {
+			plan.Credits = listValues[models.Credit](list)
+		}
+	}
 	for _, sr := range res.Submissions {
 		v, _ := strconv.Atoi(sr.ID)
 		cl := closingDoc{Version: v, State: string(sr.State), Note: req.Notes[v]}
@@ -262,7 +268,9 @@ func finishCombinedReview(c context.Context, ct combinedType, plan *combinedPlan
 	if err := combinedStepHook("closed"); err != nil {
 		return nil, err
 	}
-	dropPlan(c, plan.ID)
+	if !plan.Held {
+		dropPlan(c, plan.ID)
+	}
 	return result, nil
 }
 
@@ -379,6 +387,11 @@ func ResumeCombinedReview(c context.Context, entityType, recordID string) (*Comb
 	if err != nil {
 		return nil, err
 	}
+	// A held plan that never got every claim was never handed to its caller, so nothing followed it.
+	if plan.Held && !plan.Ready {
+		cancelCombined(c, ct, plan)
+		return nil, ErrStaleReview
+	}
 	if moved || plan.Committing {
 		reclaim(c, ct, plan)
 		return finishCombinedReview(c, ct, plan)
@@ -470,6 +483,7 @@ func cancelCombined(c context.Context, ct combinedType, plan *combinedPlanDoc) {
 	}
 	if plan.ClaimToken != "" {
 		releaseClaims(c, ct.versionCollection, plan.submittedRefs(), plan.ClaimToken)
+		releasePlanEntries(c, plan)
 	}
 	dropPlan(c, plan.ID)
 }
