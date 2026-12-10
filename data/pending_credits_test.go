@@ -38,9 +38,10 @@ func (s *PendingQueriesTestSuite) TestASubmittedEditStoresItsCreditsAndTheirBase
 		name    string
 		credits *[]models.Credit
 		pending []models.Credit
+		changed bool
 	}{
-		{"unchanged", nil, held},
-		{"removed", &[]models.Credit{}, nil},
+		{"unchanged", nil, held, false},
+		{"removed", &[]models.Credit{}, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			created, err := CreateSubmittedVolumeEdit(ctx, *id, &vo.VolumeVO{Title: "Edited " + tc.name}, "alice", nil, nil, tc.credits)
@@ -50,6 +51,10 @@ func (s *PendingQueriesTestSuite) TestASubmittedEditStoresItsCreditsAndTheirBase
 			require.NoError(t, err)
 			require.Equal(t, held, stored.BaseCredits)
 			require.ElementsMatch(t, tc.pending, stored.PendingCredits)
+			links, err := VolumeVersionLinks(ctx, *id, created.Version)
+			require.NoError(t, err)
+			require.Equal(t, tc.changed, links.CreditsChanged)
+			require.Empty(t, links.PendingPersonIDs, "credits already held aren't additions")
 		})
 	}
 }
