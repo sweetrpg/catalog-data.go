@@ -1,6 +1,9 @@
 
 ## 0.27.0 - 2026-12-10
 
+
+## 0.27.0 - 2026-12-10
+
 ### Added
 - Hold a submitted volume edit's credits and their base
 - Report whether a submitted edit changes credits
