@@ -10,7 +10,8 @@ type StoredVolumeLinks struct {
 	// PendingPersonIDs are the people the version's pending credits add to its base.
 	PendingPersonIDs []string
 	// CreditsChanged is set when an edit's pending credits differ from its base, which includes
-	// removing them all. Only then does an accept apply them.
+	// removing them all. Only then does an accept apply them. Read it from the submitted version:
+	// a version an accept derives has no base credits, so it reports false even after a removal.
 	CreditsChanged bool
 }
 
