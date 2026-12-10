@@ -1,7 +1,8 @@
 name: Tag Release
 
 on:
-  pull_request:
+  # Base-branch context: a pull_request run uses refs/pull/N/merge, which the release environment refuses.
+  pull_request_target:
     types: [closed]
     branches:
       - master

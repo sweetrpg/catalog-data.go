@@ -1,4 +1,11 @@
 
+## 0.27.1 - 2026-12-10
+
+### Fixed
+- Tag releases from a pull_request_target run
+
+
+
 ## 0.27.0 - 2026-12-10
 
 ### Added
