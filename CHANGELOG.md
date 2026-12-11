@@ -1,4 +1,11 @@
 
+## 0.29.0 - 2026-12-11
+
+### Added
+- Store staged file digests and keep returned submissions' files
+
+
+
 ## 0.28.2 - 2026-12-11
 
 ### Fixed
