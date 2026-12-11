@@ -77,18 +77,26 @@ func PlanCombinedReview(c context.Context, entityType, recordID string, req Comb
 	return plan.info(), nil
 }
 
-// holdEntries stores the decisions before claiming, so cancel can always release the claims.
+// holdEntries stores the decisions before claiming, so cancel can always release the claims. A
+// plan cancelled meanwhile is ErrStaleReview: the caller then releases what it claimed.
 func holdEntries(c context.Context, plan *combinedPlanDoc, req CombinedRequest) error {
 	plan.Record = req.Record
 	for _, e := range req.Entries {
 		plan.Entries = append(plan.Entries, planEntry{e.EntityType, e.RecordID, e.Version})
 	}
 	set := func(fields bson.D) error {
-		_, err := database.Db.Collection(combinedPlanCollection).UpdateOne(c, bson.D{{Key: "_id", Value: plan.ID}},
+		res, err := database.Db.Collection(combinedPlanCollection).UpdateOne(c,
+			bson.D{{Key: "_id", Value: plan.ID}, {Key: "cancelled", Value: bson.D{{Key: "$ne", Value: true}}}},
 			bson.D{{Key: "$set", Value: fields}})
+		if err == nil && res.MatchedCount != 1 {
+			return ErrStaleReview
+		}
 		return err
 	}
 	if err := set(bson.D{{Key: "record", Value: plan.Record}, {Key: "entries", Value: plan.Entries}}); err != nil {
+		return err
+	}
+	if err := combinedStepHook("holding"); err != nil {
 		return err
 	}
 	for _, e := range req.Entries {
@@ -119,6 +127,7 @@ func GetCombinedPlan(c context.Context, entityType, recordID string) (*CombinedP
 // ListCombinedPlans pages the unfinished reviews, oldest first, with the total. The caller must
 // be a reviewer.
 func ListCombinedPlans(c context.Context, start int64, limit int) ([]*CombinedPlanInfo, int64, error) {
+	start, limit = pageWindow(start, limit)
 	coll := database.Db.Collection(combinedPlanCollection)
 	total, err := coll.CountDocuments(c, bson.D{})
 	if err != nil {
@@ -141,11 +150,15 @@ func ListCombinedPlans(c context.Context, start int64, limit int) ([]*CombinedPl
 }
 
 // FenceCombinedReview stops the review from being cancelled, for a caller about to make a write
-// that can't be undone. A cancelled review is ErrNoCombinedPlan.
+// that can't be undone. A cancelled review is ErrNoCombinedPlan; one still being planned, or
+// abandoned while it was, is ErrStaleReview.
 func FenceCombinedReview(c context.Context, entityType, recordID string) error {
 	plan, _, err := findPlan(c, entityType, recordID)
 	if err != nil {
 		return err
+	}
+	if plan.Held && !plan.Ready {
+		return fmt.Errorf("%s %s: %w", entityType, recordID, ErrStaleReview)
 	}
 	won, err := fencePlan(c, plan)
 	if err == nil && !won {
