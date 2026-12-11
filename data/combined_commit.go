@@ -21,6 +21,7 @@ import (
 // submission), the pointer move, and how each submission closes.
 func storedPlan(c context.Context, ct combinedType, entityType, recordID string, current int, versions []int, res *Resolution, cp *CombinedPlan, req CombinedRequest) (*combinedPlanDoc, error) {
 	plan := &combinedPlanDoc{ID: newPlanID(), Type: entityType, RecordID: recordID, Reviewer: req.Reviewer, From: current, To: current, CreatedAt: time.Now()}
+	cp.in.staged.publishUnder(plan, res)
 	switch {
 	case res.Promoted != "":
 		v, _ := strconv.Atoi(res.Promoted)

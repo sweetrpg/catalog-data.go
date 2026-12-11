@@ -1,4 +1,11 @@
 
+## 0.28.1 - 2026-12-11
+
+### Fixed
+- Compare and plan staged images in combined reviews
+
+
+
 ## 0.28.0 - 2026-12-11
 
 ### Added

@@ -39,6 +39,10 @@ type CombinedPlanInfo struct {
 	// Credits are a volume's credits after the review; apply them only when CreditsChanged.
 	Credits        []models.Credit
 	CreditsChanged bool
+	// CoverFrom and SamplesFrom are the staged files the review chose. The caller copies them to
+	// the volume ID and "<id>-<n>" after FenceCombinedReview and before ResumeCombinedReview.
+	CoverFrom   string
+	SamplesFrom []string
 	// Committing means the review can no longer be cancelled.
 	Committing bool
 	CreatedAt  time.Time
@@ -47,6 +51,7 @@ type CombinedPlanInfo struct {
 func (p *combinedPlanDoc) info() *CombinedPlanInfo {
 	out := &CombinedPlanInfo{EntityType: p.Type, RecordID: p.RecordID, Reviewer: p.Reviewer, Token: p.ClaimToken,
 		Record: p.Record, From: p.From, To: p.To, Credits: p.Credits, CreditsChanged: p.CreditsChanged,
+		CoverFrom: p.CoverFrom, SamplesFrom: p.SamplesFrom,
 		Committing: p.Committing, CreatedAt: p.CreatedAt}
 	for _, e := range p.Entries {
 		out.Entries = append(out.Entries, EntryRef{EntityType: e.Type, VersionRef: VersionRef{e.RecordID, e.Version}})
