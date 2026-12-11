@@ -172,3 +172,23 @@ func (s *FirstPublicationTestSuite) TestStagedCoversAreChosenBetweenAndPublished
 		require.NotContains(t, fmt.Sprint(record["result"]), "bob-", "another submitter's staged ID is never shown")
 	}
 }
+
+func (s *FirstPublicationTestSuite) TestAHeldPlanIsLeasedToOneCallerAtATime() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		t, ctx := s.T(), s.T().Context()
+		s.twoEdits(typ, id)
+		plan, err := PlanCombinedReview(ctx, typ.name, id, s.reviewRequest(1, 2, 3))
+		require.NoError(t, err)
+		require.False(t, plan.Abandoned)
+
+		release, err := LeaseCombinedReview(ctx, typ.name, id)
+		require.NoError(t, err)
+		_, err = LeaseCombinedReview(ctx, typ.name, id)
+		require.ErrorIs(t, err, ErrReviewInProgress)
+		release(ctx)
+		release, err = LeaseCombinedReview(ctx, typ.name, id)
+		require.NoError(t, err)
+		release(ctx)
+		require.NoError(t, CancelCombinedReview(ctx, typ.name, id))
+	})
+}
