@@ -154,6 +154,7 @@ func createVolumeVersion(c context.Context, id string, volume *vo.VolumeVO, stat
 	}
 	newVersion.StagedCoverAssetId = stagedCoverAssetId
 	newVersion.StagedSampleAssetIds = stagedSampleAssetIds
+	applyStagedDigests(c, &newVersion)
 	for _, apply := range adjust {
 		apply(&newVersion)
 	}
@@ -382,6 +383,8 @@ func volumeVersionModelToVO(c context.Context, version *models.VolumeVersion) *v
 		SampleAssetIds:       version.SampleAssetIds,
 		StagedCoverAssetId:   version.StagedCoverAssetId,
 		StagedSampleAssetIds: version.StagedSampleAssetIds,
+		StagedCoverDigest:    version.StagedCoverDigest,
+		StagedSampleDigests:  version.StagedSampleDigests,
 		Systems:              systemsFromTitles(version.SystemIds, version.SystemTitles),
 		SystemTitles:         version.SystemTitles,
 		Publishers:           publishers,

@@ -152,6 +152,7 @@ func AddPendingVolumeWithCredits(c context.Context, volume *vo.VolumeVO, submitt
 	version.CoverAssetId, version.SampleAssetIds = "", nil
 	version.PendingCredits = credits
 	version.StagedCoverAssetId, version.StagedSampleAssetIds = stagedCoverAssetId, stagedSampleAssetIds
+	applyStagedDigests(c, &version)
 	version.ReviewedBy, version.ReviewedAt, version.ReviewNote, version.ResultingVersion = nil, nil, nil, nil
 	if err := validateItems(version.Tags, version.Properties, nil, nil); err != nil {
 		return nil, err
