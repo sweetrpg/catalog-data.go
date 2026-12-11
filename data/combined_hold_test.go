@@ -70,7 +70,6 @@ func (s *FirstPublicationTestSuite) TestAHeldReviewResumedAfterALaterEditLeavesO
 		t, ctx := s.T(), s.T().Context()
 		s.addEdit(typ, id, 2, 1, "bob", "b", time.Now())
 		req := s.reviewRequest(1, 2)
-		req.Picks = nil
 		_, err := PlanCombinedReview(ctx, typ.name, id, req)
 		require.NoError(t, err)
 		_, err = ResumeCombinedReview(ctx, typ.name, id)
