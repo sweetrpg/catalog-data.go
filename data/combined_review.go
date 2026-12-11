@@ -62,6 +62,7 @@ type CombinedSubmission struct {
 type CombinedInput struct {
 	Current     fieldSet
 	Submissions []CombinedSubmission
+	staged      stagedImages
 }
 
 // SubmissionVersions is a submitted edit as read from storage.
