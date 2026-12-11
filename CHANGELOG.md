@@ -1,4 +1,15 @@
 
+## 0.28.0 - 2026-12-11
+
+### Added
+- View, hold, and read the outcome of a combined review
+
+
+### Fixed
+- Fence held planning against cancel and keep archived versions archived
+
+
+
 ## 0.27.2 - 2026-12-10
 
 ### Fixed
