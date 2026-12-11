@@ -140,7 +140,8 @@ func (s *FirstPublicationTestSuite) TestStagedCoversAreChosenBetweenAndPublished
 			bson.M{"$set": bson.M{"notes": s.versionDocAt(typ, id, 1)["notes"], "staged_cover_asset_id": by + "-cover",
 				"staged_sample_asset_ids": []string{by + "-s0", by + "-s1"}}})
 		require.NoError(t, err)
-	}	view, err := ViewCombinedReview(ctx, "volume", id, &[]models.Credit{})
+	}
+	view, err := ViewCombinedReview(ctx, "volume", id, &[]models.Credit{})
 	require.NoError(t, err)
 	require.Len(t, view.Slots, 2)
 	require.Equal(t, "cover_asset_id", view.Slots[0].Field)
