@@ -525,13 +525,13 @@ type PendingStagedAssetIds struct {
 	SampleAssetIds []string `json:"sampleAssetIds"`
 }
 
-// ListPendingStagedAssetIds scans every submitted volume version for a staged cover/sample
-// reference. Cheap at current data volumes (small pending-submission counts, matching the
+// ListPendingStagedAssetIds scans every submitted or returned volume version for a staged
+// cover/sample reference. Cheap at current data volumes (small pending-submission counts, matching the
 // platform's existing "no new index/search endpoint needed yet" precedent for similarly-sized
 // collections) - a full collection scan, not a lookup by id, since the reclaim job needs the
 // whole referenced set each run.
 func ListPendingStagedAssetIds(c context.Context) (*PendingStagedAssetIds, error) {
-	filter := bson.D{{Key: "state", Value: string(models.VersionStateSubmitted)}}
+	filter := bson.D{{Key: "state", Value: bson.D{{Key: "$in", Value: openSubmissionStates}}}}
 	projection := bson.D{
 		{Key: "staged_cover_asset_id", Value: 1},
 		{Key: "staged_sample_asset_ids", Value: 1},
