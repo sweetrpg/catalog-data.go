@@ -102,6 +102,10 @@ type CombinedRequest struct {
 	// CurrentCredits are a volume's credits now; contributions aren't versioned, so the caller
 	// reads them. Required for volumes.
 	CurrentCredits *[]models.Credit
+	// Record and Entries are the caller's decisions on unpublished records the submissions use.
+	// Only PlanCombinedReview takes them: the plan stores Record and claims Entries.
+	Record  models.AcceptRecord
+	Entries []EntryRef
 }
 
 // ClosedSubmission is how one submitted version ended.
@@ -145,6 +149,15 @@ type combinedPlanDoc struct {
 	Committing bool      `bson:"committing"`
 	Cancelled  bool      `bson:"cancelled"`
 	CreatedAt  time.Time `bson:"created_at"`
+	// Held plans stay until FinishCombinedReview, so the caller's own steps can be resumed.
+	// Ready is set once a held plan has every claim.
+	Held    bool                `bson:"held,omitempty"`
+	Ready   bool                `bson:"ready,omitempty"`
+	Record  models.AcceptRecord `bson:"record"`
+	Entries []planEntry         `bson:"entries,omitempty"`
+	// Credits are a volume's credits after the review, when CreditsChanged.
+	Credits        []models.Credit `bson:"credits,omitempty"`
+	CreditsChanged bool            `bson:"credits_changed,omitempty"`
 }
 
 // EnsureCombinedReviewIndexes creates the unique (type, record) index that makes a plan the
@@ -162,14 +175,24 @@ func EnsureCombinedReviewIndexes(c context.Context) error {
 // the result. A stale request (ErrStaleReview) changes nothing; a record already under review is
 // ErrReviewInProgress. If the call fails after the plan was stored, ResumeCombinedReview finishes it.
 func ApplyCombinedReview(c context.Context, entityType, recordID string, req CombinedRequest) (*CombinedResult, error) {
-	ct, ok := combinedTypes[entityType]
-	if !ok {
-		return nil, fmt.Errorf("unknown entity type %q", entityType)
-	}
-	plan, err := buildCombinedPlan(c, ct, entityType, recordID, req)
+	ct, plan, err := startCombinedReview(c, entityType, recordID, req, false)
 	if err != nil {
 		return nil, err
 	}
+	return finishCombinedReview(c, ct, plan)
+}
+
+// startCombinedReview stores the plan and takes the submissions' claims.
+func startCombinedReview(c context.Context, entityType, recordID string, req CombinedRequest, held bool) (combinedType, *combinedPlanDoc, error) {
+	ct, ok := combinedTypes[entityType]
+	if !ok {
+		return ct, nil, fmt.Errorf("unknown entity type %q", entityType)
+	}
+	plan, err := buildCombinedPlan(c, ct, entityType, recordID, req)
+	if err != nil {
+		return ct, nil, err
+	}
+	plan.Held = held
 	// The token is stored with the plan before any claim is taken, so a crash can't lose it and
 	// cancel can always release the claims.
 	// A caller holding the record claim lends its token, so the two claims don't exclude each other.
@@ -179,25 +202,25 @@ func ApplyCombinedReview(c context.Context, entityType, recordID string, req Com
 	if _, err := database.Db.Collection(combinedPlanCollection).InsertOne(c, plan); err != nil {
 		dropDerived(c, ct, plan)
 		if mongo.IsDuplicateKeyError(err) {
-			return nil, fmt.Errorf("%s %s: %w", entityType, recordID, ErrReviewInProgress)
+			return ct, nil, fmt.Errorf("%s %s: %w", entityType, recordID, ErrReviewInProgress)
 		}
-		return nil, err
+		return ct, nil, err
 	}
 	// Plan first, then look: ClaimRecord claims first, then looks. Of two racing, at least one
 	// sees the other.
 	if err := checkNoOtherRecordClaim(c, entityType, recordID, plan.ClaimToken); err != nil {
 		dropPlan(c, plan.ID)
 		dropDerived(c, ct, plan)
-		return nil, err
+		return ct, nil, err
 	}
 	if err := combinedStepHook("planned"); err != nil {
-		return nil, err
+		return ct, nil, err
 	}
 	if err := claimVersionsWith(c, ct.versionCollection, plan.submittedRefs(), req.Reviewer, plan.ClaimToken); err != nil {
 		cancelCombined(c, ct, plan)
-		return nil, claimError(err)
+		return ct, nil, claimError(err)
 	}
-	return finishCombinedReview(c, ct, plan)
+	return ct, plan, nil
 }
 
 // combinedStepHook is replaced in tests to stop a review between steps, as a crash would; such

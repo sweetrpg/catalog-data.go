@@ -30,6 +30,12 @@ func storedPlan(c context.Context, ct combinedType, entityType, recordID string,
 			return nil, err
 		}
 	}
+	if entityType == "volume" {
+		list := res.Result[creditsField]
+		if plan.CreditsChanged = !sameList(cp.in.Current[creditsField], list); plan.CreditsChanged && list != nil {
+			plan.Credits = listValues[models.Credit](list)
+		}
+	}
 	for _, sr := range res.Submissions {
 		v, _ := strconv.Atoi(sr.ID)
 		cl := closingDoc{Version: v, State: string(sr.State), Note: req.Notes[v]}
@@ -230,8 +236,11 @@ func fencePlan(c context.Context, plan *combinedPlanDoc) (bool, error) {
 func finishCombinedReview(c context.Context, ct combinedType, plan *combinedPlanDoc) (*CombinedResult, error) {
 	versions := database.Db.Collection(ct.versionCollection)
 	now := time.Now()
+	// Only a still-submitted version is set live: a resumed held plan may find it archived by a
+	// later edit, and it must stay so.
 	if plan.Promoted != nil {
-		if err := setPlanVersionState(c, versions, plan, *plan.Promoted, models.VersionStateLive, now); err != nil {
+		if err := setPlanVersionState(c, versions, plan, *plan.Promoted, models.VersionStateLive, now,
+			bson.E{Key: "state", Value: string(models.VersionStateSubmitted)}); err != nil {
 			return nil, err
 		}
 	}
@@ -262,7 +271,9 @@ func finishCombinedReview(c context.Context, ct combinedType, plan *combinedPlan
 	if err := combinedStepHook("closed"); err != nil {
 		return nil, err
 	}
-	dropPlan(c, plan.ID)
+	if !plan.Held {
+		dropPlan(c, plan.ID)
+	}
 	return result, nil
 }
 
@@ -322,12 +333,13 @@ func publishOnPointer(c context.Context, ct combinedType, versions *mongo.Collec
 
 // setPlanVersionState sets a version's state, finding it by number except for a derived version,
 // which has the plan's own ID. It is a no-op once the state is set.
-func setPlanVersionState(c context.Context, versions *mongo.Collection, plan *combinedPlanDoc, version int, state models.VersionState, now time.Time) error {
+func setPlanVersionState(c context.Context, versions *mongo.Collection, plan *combinedPlanDoc, version int, state models.VersionState, now time.Time, match ...bson.E) error {
 	set := bson.D{{Key: "state", Value: string(state)}}
 	if state == models.VersionStateLive && plan.Promoted != nil && *plan.Promoted == version {
 		set = append(set, bson.E{Key: "reviewed_by", Value: plan.Reviewer}, bson.E{Key: "reviewed_at", Value: now})
 	}
-	_, err := versions.UpdateOne(c, bson.D{{Key: "record_id", Value: plan.RecordID}, {Key: "version", Value: version}}, bson.D{{Key: "$set", Value: set}})
+	filter := append(bson.D{{Key: "record_id", Value: plan.RecordID}, {Key: "version", Value: version}}, match...)
+	_, err := versions.UpdateOne(c, filter, bson.D{{Key: "$set", Value: set}})
 	return err
 }
 
@@ -335,16 +347,23 @@ func setPlanVersionState(c context.Context, versions *mongo.Collection, plan *co
 // submission while it is still submitted (or already in its final state, for a repeat or a
 // promoted submission), so a repeat changes nothing.
 func closePlanSubmission(c context.Context, versions *mongo.Collection, plan *combinedPlanDoc, cl closingDoc, now time.Time) error {
-	set := bson.D{{Key: "state", Value: cl.State}, {Key: "reviewed_by", Value: plan.Reviewer}, {Key: "reviewed_at", Value: now},
-		{Key: "outcome", Value: cl.Records}}
+	set := bson.D{{Key: "reviewed_by", Value: plan.Reviewer}, {Key: "reviewed_at", Value: now}, {Key: "outcome", Value: cl.Records}}
 	if cl.Note != nil {
 		set = append(set, bson.E{Key: "review_note", Value: *cl.Note})
 	}
 	if cl.ResultingVersion != nil {
 		set = append(set, bson.E{Key: "resulting_version", Value: *cl.ResultingVersion})
 	}
+	from := bson.A{string(models.VersionStateSubmitted), cl.State}
+	// A promoted submission is already live, or archived by a later edit: record its outcome and
+	// leave its state alone.
+	if plan.Promoted != nil && *plan.Promoted == cl.Version {
+		from = bson.A{cl.State, string(models.VersionStateArchived)}
+	} else {
+		set = append(set, bson.E{Key: "state", Value: cl.State})
+	}
 	_, err := versions.UpdateOne(c, bson.D{{Key: "record_id", Value: plan.RecordID}, {Key: "version", Value: cl.Version},
-		{Key: "state", Value: bson.D{{Key: "$in", Value: bson.A{string(models.VersionStateSubmitted), cl.State}}}}},
+		{Key: "state", Value: bson.D{{Key: "$in", Value: from}}}},
 		bson.D{{Key: "$set", Value: set}, {Key: "$unset", Value: bson.D{{Key: "claim", Value: ""}}}})
 	return err
 }
@@ -378,6 +397,22 @@ func ResumeCombinedReview(c context.Context, entityType, recordID string) (*Comb
 	moved, err := planMoved(c, ct, plan)
 	if err != nil {
 		return nil, err
+	}
+	// A held plan that never got every claim was never handed to its caller, so nothing followed it.
+	// Marking it cancelled only while not ready keeps this from dropping a plan that became ready
+	// since it was read, or that its planner is about to mark ready.
+	if plan.Held && !plan.Ready {
+		res, err := database.Db.Collection(combinedPlanCollection).UpdateOne(c,
+			bson.D{{Key: "_id", Value: plan.ID}, {Key: "ready", Value: bson.D{{Key: "$ne", Value: true}}}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "cancelled", Value: true}}}})
+		if err != nil {
+			return nil, err
+		}
+		if res.MatchedCount == 0 {
+			return ResumeCombinedReview(c, entityType, recordID)
+		}
+		cancelCombined(c, ct, plan)
+		return nil, ErrStaleReview
 	}
 	if moved || plan.Committing {
 		reclaim(c, ct, plan)
@@ -470,6 +505,7 @@ func cancelCombined(c context.Context, ct combinedType, plan *combinedPlanDoc) {
 	}
 	if plan.ClaimToken != "" {
 		releaseClaims(c, ct.versionCollection, plan.submittedRefs(), plan.ClaimToken)
+		releasePlanEntries(c, plan)
 	}
 	dropPlan(c, plan.ID)
 }
