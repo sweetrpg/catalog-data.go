@@ -50,6 +50,9 @@ type combinedRead struct {
 	submittedAt time.Time
 	// pending and base are the credits a submission proposes and started from (volumes only).
 	pending, base []models.Credit
+	// stagedCover and stagedSamples are a volume submission's new files.
+	stagedCover   string
+	stagedSamples []string
 }
 
 func genericCombinedType[T any](cfg entityVersioningConfig[T]) combinedType {
@@ -73,8 +76,9 @@ var combinedTypes = map[string]combinedType{
 		if err != nil || v == nil {
 			return nil, err
 		}
+		cover, samples := stagedImagesOf(v)
 		return &combinedRead{fields: volumeVersionFields(v, nil), state: v.State, baseVersion: v.BaseVersion, submittedAt: v.SubmittedAt,
-			pending: v.PendingCredits, base: v.BaseCredits}, nil
+			pending: v.PendingCredits, base: v.BaseCredits, stagedCover: cover, stagedSamples: samples}, nil
 	}},
 }
 
@@ -158,6 +162,9 @@ type combinedPlanDoc struct {
 	// Credits are a volume's credits after the review, when CreditsChanged.
 	Credits        []models.Credit `bson:"credits,omitempty"`
 	CreditsChanged bool            `bson:"credits_changed,omitempty"`
+	// CoverFrom and SamplesFrom are the chosen staged files.
+	CoverFrom   string   `bson:"cover_from,omitempty"`
+	SamplesFrom []string `bson:"samples_from,omitempty"`
 }
 
 // EnsureCombinedReviewIndexes creates the unique (type, record) index that makes a plan the
@@ -193,6 +200,10 @@ func startCombinedReview(c context.Context, entityType, recordID string, req Com
 		return ct, nil, err
 	}
 	plan.Held = held
+	if !held && (plan.CoverFrom != "" || len(plan.SamplesFrom) > 0) {
+		dropDerived(c, ct, plan)
+		return ct, nil, ErrStagedImages
+	}
 	// The token is stored with the plan before any claim is taken, so a crash can't lose it and
 	// cancel can always release the claims.
 	// A caller holding the record claim lends its token, so the two claims don't exclude each other.
@@ -348,6 +359,7 @@ func loadCombinedInput(c context.Context, ct combinedType, recordID string, curr
 		cur.fields.credits = *req.CurrentCredits
 	}
 	var subs []SubmissionVersions
+	staged := newStagedImages()
 	for _, v := range versions {
 		sub, err := ct.read(c, recordID, v)
 		if err != nil || sub == nil {
@@ -361,10 +373,13 @@ func loadCombinedInput(c context.Context, ct combinedType, recordID string, curr
 			return CombinedInput{}, errors.Join(err, ErrVersionNotFound)
 		}
 		base.fields.credits, sub.fields.credits = sub.base, sub.pending
-		subs = append(subs, SubmissionVersions{ID: strconv.Itoa(v), SubmittedAt: sub.submittedAt, Base: base.fields, Content: sub.fields})
+		staged.proposeStaged(submissionID(v), sub)
+		subs = append(subs, SubmissionVersions{ID: submissionID(v), SubmittedAt: sub.submittedAt, Base: base.fields, Content: sub.fields})
 	}
 	slices.SortStableFunc(subs, func(a, b SubmissionVersions) int { return a.SubmittedAt.Compare(b.SubmittedAt) })
-	return NewCombinedInput(cur.fields, subs)
+	in, err := NewCombinedInput(cur.fields, subs)
+	in.staged = staged
+	return in, err
 }
 
 func newPlanID() string { return primitive.NewObjectID().Hex() }

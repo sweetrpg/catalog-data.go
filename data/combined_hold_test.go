@@ -1,6 +1,7 @@
 package data
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -119,5 +120,54 @@ func (s *FirstPublicationTestSuite) TestAPlanAbandonedWhileBeingPlannedClaimsNot
 				require.Equal(t, int64(0), s.planCount(id))
 			})
 		})
+	}
+}
+
+func (s *FirstPublicationTestSuite) TestStagedCoversAreChosenBetweenAndPublishedUnderTheVolumeID() {
+	t, ctx := s.T(), s.T().Context()
+	var typ firstPublicationType
+	for _, candidate := range firstPublicationTypes() {
+		if candidate.name == "volume" {
+			typ = candidate
+		}
+	}
+	id := s.liveRecord(typ)
+	now := time.Now()
+	for i, by := range []string{"bob", "cora"} {
+		// Only the staged cover differs from the base.
+		s.addEdit(typ, id, i+2, 1, by, "", now.Add(time.Duration(i)*time.Second))
+		_, err := database.Db.Collection(typ.versionCollection).UpdateOne(ctx, bson.M{"record_id": id, "version": i + 2},
+			bson.M{"$set": bson.M{"notes": s.versionDocAt(typ, id, 1)["notes"], "staged_cover_asset_id": by + "-cover",
+				"staged_sample_asset_ids": []string{by + "-s0", by + "-s1"}}})
+		require.NoError(t, err)
+	}	view, err := ViewCombinedReview(ctx, "volume", id, &[]models.Credit{})
+	require.NoError(t, err)
+	require.Len(t, view.Slots, 2)
+	require.Equal(t, "cover_asset_id", view.Slots[0].Field)
+	require.Len(t, view.Slots[0].Proposals, 2)
+	require.Equal(t, "sample_asset_ids", view.Slots[1].Field)
+
+	req := s.reviewRequest(1, 2, 3)
+	req.Picks = []Pick{{Field: "cover_asset_id", Option: 0}, {Field: "sample_asset_ids", Option: 1}}
+	_, err = ApplyCombinedReview(ctx, "volume", id, req)
+	require.ErrorIs(t, err, ErrStagedImages)
+
+	plan, err := PlanCombinedReview(ctx, "volume", id, req)
+	require.NoError(t, err)
+	require.Equal(t, "bob-cover", plan.CoverFrom)
+	require.Equal(t, []string{"cora-s0", "cora-s1"}, plan.SamplesFrom)
+	require.NoError(t, FenceCombinedReview(ctx, "volume", id))
+	_, err = ResumeCombinedReview(ctx, "volume", id)
+	require.NoError(t, err)
+	require.NoError(t, FinishCombinedReview(ctx, "volume", id))
+
+	published := s.versionDocAt(typ, id, plan.To)
+	require.Equal(t, id, published["cover_asset_id"])
+	require.Nil(t, published["staged_cover_asset_id"])
+	require.EqualValues(t, bson.A{id + "-0", id + "-1"}, published["sample_asset_ids"])
+	outcome, err := GetSubmissionOutcome(ctx, "volume", id, 3, VersionReader{UserID: "cora"})
+	require.NoError(t, err)
+	for _, record := range outcome.Records {
+		require.NotContains(t, fmt.Sprint(record["result"]), "bob-", "another submitter's staged ID is never shown")
 	}
 }
