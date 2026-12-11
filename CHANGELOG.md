@@ -1,4 +1,11 @@
 
+## 0.28.2 - 2026-12-11
+
+### Fixed
+- Lease a held plan and report abandoned ones
+
+
+
 ## 0.28.1 - 2026-12-11
 
 ### Fixed

@@ -9,6 +9,7 @@ import (
 	"github.com/sweetrpg/catalog-objects.go/models"
 	"github.com/sweetrpg/mongodb.go/database"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
@@ -45,14 +46,17 @@ type CombinedPlanInfo struct {
 	SamplesFrom []string
 	// Committing means the review can no longer be cancelled.
 	Committing bool
-	CreatedAt  time.Time
+	// Abandoned means the decision never took: it was cancelled, or never got every claim. The
+	// caller must write nothing for it and call ResumeCombinedReview, which drops it.
+	Abandoned bool
+	CreatedAt time.Time
 }
 
 func (p *combinedPlanDoc) info() *CombinedPlanInfo {
 	out := &CombinedPlanInfo{EntityType: p.Type, RecordID: p.RecordID, Reviewer: p.Reviewer, Token: p.ClaimToken,
 		Record: p.Record, From: p.From, To: p.To, Credits: p.Credits, CreditsChanged: p.CreditsChanged,
 		CoverFrom: p.CoverFrom, SamplesFrom: p.SamplesFrom,
-		Committing: p.Committing, CreatedAt: p.CreatedAt}
+		Committing: p.Committing, Abandoned: p.Cancelled || (p.Held && !p.Ready), CreatedAt: p.CreatedAt}
 	for _, e := range p.Entries {
 		out.Entries = append(out.Entries, EntryRef{EntityType: e.Type, VersionRef: VersionRef{e.RecordID, e.Version}})
 	}
@@ -193,4 +197,34 @@ func FinishCombinedReview(c context.Context, entityType, recordID string) error 
 	releasePlanEntries(c, plan)
 	dropPlan(c, plan.ID)
 	return nil
+}
+
+// combinedLease outlasts a request; a crashed holder blocks a resume for no longer.
+const combinedLease = 2 * time.Minute
+
+// LeaseCombinedReview lets one caller at a time run a held plan's steps, whose writes outside
+// this package (credits) aren't safe to run twice at once. A leased plan is
+// ErrReviewInProgress. Call release when done.
+func LeaseCombinedReview(c context.Context, entityType, recordID string) (release func(context.Context), err error) {
+	plan, _, err := findPlan(c, entityType, recordID)
+	if err != nil {
+		return nil, err
+	}
+	token, now := primitive.NewObjectID().Hex(), time.Now()
+	coll := database.Db.Collection(combinedPlanCollection)
+	res, err := coll.UpdateOne(c, bson.D{{Key: "_id", Value: plan.ID}, {Key: "$or", Value: bson.A{
+		bson.D{{Key: "lease_until", Value: bson.D{{Key: "$exists", Value: false}}}},
+		bson.D{{Key: "lease_until", Value: bson.D{{Key: "$lt", Value: now}}}},
+	}}}, bson.D{{Key: "$set", Value: bson.D{{Key: "lease", Value: token}, {Key: "lease_until", Value: now.Add(combinedLease)}}}})
+	if err != nil {
+		return nil, err
+	}
+	if res.MatchedCount == 0 {
+		return nil, fmt.Errorf("%s %s: %w", entityType, recordID, ErrReviewInProgress)
+	}
+	return func(c context.Context) {
+		// A failed release only delays the next resume until the lease ends.
+		_, _ = coll.UpdateOne(context.WithoutCancel(c), bson.D{{Key: "_id", Value: plan.ID}, {Key: "lease", Value: token}},
+			bson.D{{Key: "$unset", Value: bson.D{{Key: "lease", Value: ""}, {Key: "lease_until", Value: ""}}}})
+	}, nil
 }
