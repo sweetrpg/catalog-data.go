@@ -92,6 +92,23 @@ func getVolumeMeta(c context.Context, id string) (*models.VolumeMeta, error) {
 	return results[0], nil
 }
 
+// getVolumeMetas loads the meta records for ids in one query, keyed by ID, so a list page
+// doesn't pay one database round trip per row.
+func getVolumeMetas(c context.Context, ids bson.A) (map[string]*models.VolumeMeta, error) {
+	out := make(map[string]*models.VolumeMeta, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	results, err := database.Query[models.VolumeMeta](volumeMetaCollection, bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}, nil, nil, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range results {
+		out[m.ID] = m
+	}
+	return out, nil
+}
+
 func getVolumeVersion(c context.Context, recordID string, version int) (*models.VolumeVersion, error) {
 	filter := bson.D{{Key: "record_id", Value: recordID}, {Key: "version", Value: version}}
 	results, err := database.Query[models.VolumeVersion](volumeVersionCollection, filter, nil, nil, 0, 1)

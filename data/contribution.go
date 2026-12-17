@@ -66,6 +66,35 @@ func contributionModelToVO(c context.Context, model *models.Contribution) *vo.Co
 	}
 }
 
+// contributionsToVOs resolves every contribution's person and volume with one batch lookup per
+// kind, instead of the several queries per row that contributionModelToVO costs. A person or
+// volume that isn't published resolves to nil, as in GetPerson and GetVolume.
+func contributionsToVOs(c context.Context, rows []*models.Contribution) ([]*vo.ContributionVO, error) {
+	personIDs, volumeIDs := make([]string, 0, len(rows)), make([]string, 0, len(rows))
+	for _, row := range rows {
+		personIDs = append(personIDs, row.PersonId)
+		volumeIDs = append(volumeIDs, row.VolumeId)
+	}
+	people, err := publishedPersons(c, personIDs)
+	if err != nil {
+		return nil, err
+	}
+	volumes, err := publishedVolumes(c, volumeIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	vos := make([]*vo.ContributionVO, 0, len(rows))
+	for _, row := range rows {
+		vos = append(vos, &vo.ContributionVO{
+			ID: row.ID, Person: people[row.PersonId], Volume: volumes[row.VolumeId], Role: row.Role,
+			CreatedAt: row.CreatedAt, CreatedBy: row.CreatedBy, UpdatedAt: row.UpdatedAt, UpdatedBy: row.UpdatedBy,
+			DeletedAt: row.DeletedAt, DeletedBy: row.DeletedBy,
+		})
+	}
+	return vos, nil
+}
+
 // Get many contributions.
 //
 //	@Summary Query the datastore for contributions.
@@ -82,12 +111,7 @@ func QueryContributions(c context.Context, params apiutil.QueryParams) ([]*vo.Co
 		return nil, err
 	}
 
-	vos := make([]*vo.ContributionVO, 0, len(models))
-	for _, model := range models {
-		vos = append(vos, contributionModelToVO(c, model))
-	}
-
-	return vos, nil
+	return contributionsToVOs(c, models)
 }
 
 // QueryContributionsByVolume returns every contribution credited to volumeID.
@@ -100,11 +124,7 @@ func QueryContributionsByVolume(c context.Context, volumeID string) ([]*vo.Contr
 		return nil, err
 	}
 
-	vos := make([]*vo.ContributionVO, 0, len(results))
-	for _, model := range results {
-		vos = append(vos, contributionModelToVO(c, model))
-	}
-	return vos, nil
+	return contributionsToVOs(c, results)
 }
 
 // AddContribution creates a new person-to-volume credit with a single role and returns its ID.
