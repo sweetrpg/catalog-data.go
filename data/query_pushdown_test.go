@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +17,9 @@ import (
 	dbconstants "github.com/sweetrpg/mongodb.go/constants"
 	"github.com/sweetrpg/mongodb.go/database"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/event"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // QueryPushdownTestSuite covers stage 2 of catalog-list-handlers-query-pushdown: the multi-field
@@ -330,4 +334,136 @@ func (suite *QueryPushdownTestSuite) TestDescendingSortVolumesByPrefixedTitle() 
 
 func TestQueryPushdownTestSuite(t *testing.T) {
 	suite.Run(t, new(QueryPushdownTestSuite))
+}
+
+// Metas are loaded as one batch per page; each row must still pair with its own record's meta,
+// and a soft-deleted record must stay out of the page.
+func (suite *QueryPushdownTestSuite) TestQueryPublishersPairsEachRowWithItsOwnMeta() {
+	ctx := suite.T().Context()
+	mk := fmt.Sprintf("bm%d", time.Now().UnixNano())
+	ids := map[string]string{}
+	for _, n := range []string{mk + " Alpha", mk + " Bravo", mk + " Charlie"} {
+		id, err := AddPublisher(ctx, &vo.PublisherVO{Name: n})
+		assert.NoError(suite.T(), err)
+		ids[n] = *id
+	}
+	assert.NoError(suite.T(), SoftDeletePublisher(ctx, ids[mk+" Bravo"], "tester"))
+
+	results, err := QueryPublishers(ctx, apiutil.QueryParams{Limit: 200, Filter: regexFilter("name", mk)})
+
+	assert.NoError(suite.T(), err)
+	got := map[string]string{}
+	for _, r := range results {
+		got[r.Name] = r.ID
+	}
+	assert.Equal(suite.T(), map[string]string{mk + " Alpha": ids[mk+" Alpha"], mk + " Charlie": ids[mk+" Charlie"]}, got)
+}
+
+func (suite *QueryPushdownTestSuite) TestQueryVolumesPairsEachRowWithItsOwnMeta() {
+	ctx := suite.T().Context()
+	mk := fmt.Sprintf("bv%d", time.Now().UnixNano())
+	ids := map[string]string{}
+	for _, n := range []string{mk + " One", mk + " Two", mk + " Three"} {
+		id, err := AddVolume(ctx, &vo.VolumeVO{Title: n})
+		assert.NoError(suite.T(), err)
+		ids[n] = *id
+	}
+	assert.NoError(suite.T(), SoftDeleteVolume(ctx, ids[mk+" Two"], "tester"))
+
+	results, err := QueryVolumes(ctx, apiutil.QueryParams{Limit: 200, Filter: []apiutil.Filter{{Field: "q", Value: []string{mk}}}})
+
+	assert.NoError(suite.T(), err)
+	got := map[string]string{}
+	for _, r := range results {
+		got[r.Title] = r.ID
+	}
+	assert.Equal(suite.T(), map[string]string{mk + " One": ids[mk+" One"], mk + " Three": ids[mk+" Three"]}, got)
+}
+
+// countFinds runs fn against a client that counts the find commands it sends, so the count is
+// this test's alone and needs no server privileges.
+func (suite *QueryPushdownTestSuite) countFinds(fn func()) int64 {
+	var finds atomic.Int64
+	monitor := &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+		if e.CommandName == "find" {
+			finds.Add(1)
+		}
+	}}
+	client, err := mongo.Connect(suite.T().Context(), options.Client().ApplyURI(os.Getenv("TEST_DB_URI")).SetMonitor(monitor))
+	if !assert.NoError(suite.T(), err) {
+		return 0
+	}
+	original := database.Db
+	database.Db = client.Database(original.Name())
+	defer func() {
+		database.Db = original
+		_ = client.Disconnect(context.Background())
+	}()
+	fn()
+	return finds.Load()
+}
+
+// A list page costs the same number of queries whatever its size: metas load in one batch, not
+// one per row.
+func (suite *QueryPushdownTestSuite) TestListQueryCountDoesNotGrowWithPageSize() {
+	ctx := suite.T().Context()
+	mk := fmt.Sprintf("qc%d", time.Now().UnixNano())
+	for i := 0; i < 30; i++ {
+		_, err := AddPublisher(ctx, &vo.PublisherVO{Name: fmt.Sprintf("%s %02d", mk, i)})
+		assert.NoError(suite.T(), err)
+		_, err = AddVolume(ctx, &vo.VolumeVO{Title: fmt.Sprintf("%s %02d", mk, i)})
+		assert.NoError(suite.T(), err)
+	}
+	queriesFor := func(list func(limit int) (int, error), limit int) int64 {
+		return suite.countFinds(func() {
+			rows, err := list(limit)
+			assert.NoError(suite.T(), err)
+			assert.Equal(suite.T(), limit, rows)
+		})
+	}
+	publishers := func(limit int) (int, error) {
+		rows, err := QueryPublishers(ctx, apiutil.QueryParams{Limit: limit, Filter: regexFilter("name", mk)})
+		return len(rows), err
+	}
+	volumes := func(limit int) (int, error) {
+		rows, err := QueryVolumes(ctx, apiutil.QueryParams{Limit: limit, Filter: []apiutil.Filter{{Field: "q", Value: []string{mk}}}})
+		return len(rows), err
+	}
+
+	assert.Equal(suite.T(), queriesFor(publishers, 3), queriesFor(publishers, 30), "publishers")
+	assert.Equal(suite.T(), queriesFor(volumes, 3), queriesFor(volumes, 30), "volumes")
+}
+
+// Resolving each contribution's person and volume takes a fixed number of queries per page, and
+// every row still carries its own person and volume.
+func (suite *QueryPushdownTestSuite) TestContributionQueryCountDoesNotGrowWithPageSize() {
+	ctx := suite.T().Context()
+	mk := fmt.Sprintf("qk%d", time.Now().UnixNano())
+	volumeWith := func(title string, credits int) string {
+		volume, err := AddVolume(ctx, &vo.VolumeVO{Title: mk + " " + title})
+		assert.NoError(suite.T(), err)
+		for i := 0; i < credits; i++ {
+			person, err := AddPerson(ctx, &vo.PersonVO{Name: fmt.Sprintf("%s %s %02d", mk, title, i)})
+			assert.NoError(suite.T(), err)
+			_, err = AddContribution(ctx, *person, *volume, "Author", "tester")
+			assert.NoError(suite.T(), err)
+		}
+		return *volume
+	}
+	small, large := volumeWith("small", 3), volumeWith("large", 30)
+	queriesFor := func(volumeID string, want int) int64 {
+		return suite.countFinds(func() {
+			rows, err := QueryContributionsByVolume(ctx, volumeID)
+			assert.NoError(suite.T(), err)
+			assert.Len(suite.T(), rows, want)
+			for _, row := range rows {
+				if assert.NotNil(suite.T(), row.Person) && assert.NotNil(suite.T(), row.Volume) {
+					assert.Equal(suite.T(), volumeID, row.Volume.ID)
+					assert.Contains(suite.T(), row.Person.Name, mk)
+				}
+			}
+		})
+	}
+
+	assert.Equal(suite.T(), queriesFor(small, 3), queriesFor(large, 30))
 }

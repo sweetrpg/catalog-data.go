@@ -246,6 +246,37 @@ func GetVolume(c context.Context, id string) (*vo.VolumeVO, error) {
 	return flattenVolume(c, meta, version), nil
 }
 
+// publishedVolumes resolves ids to their published volumes in two queries, keyed by ID.
+func publishedVolumes(c context.Context, ids []string) (map[string]*vo.VolumeVO, error) {
+	out := make(map[string]*vo.VolumeVO, len(ids))
+	metas, err := getVolumeMetas(c, distinctIDs(ids))
+	if err != nil {
+		return nil, err
+	}
+	var pairs bson.A
+	for id, meta := range metas {
+		if isPublished(meta.CurrentVersion) {
+			pairs = append(pairs, bson.D{{Key: "record_id", Value: id}, {Key: "version", Value: meta.CurrentVersion}})
+		}
+	}
+	if len(pairs) == 0 {
+		return out, nil
+	}
+	versions, err := database.Query[models.VolumeVersion](volumeVersionCollection, bson.D{{Key: "$or", Value: pairs}}, nil, nil, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range versions {
+		out[v.RecordID] = flattenVolume(c, metas[v.RecordID], v)
+	}
+	for _, pair := range pairs {
+		if id := pair.(bson.D)[0].Value.(string); out[id] == nil {
+			logging.Logger.Error(fmt.Sprintf("volume %s: meta points at missing current version %v", id, pair.(bson.D)[1].Value))
+		}
+	}
+	return out, nil
+}
+
 // relationIDs extracts each element's ID from a pointer-slice relationship field - the
 // counterpart to the *ByIDs functions below, which resolve IDs back into VOs. Both directions
 // live here rather than using util.Map (which always dereferences into a value slice) since
@@ -481,13 +512,19 @@ func QueryVolumes(c context.Context, params apiutil.QueryParams) ([]*vo.VolumeVO
 	// flattenVolume -> systemsFromTitles), so serving a page of volumes makes no
 	// game-systems-api call. This replaced a per-volume GetSystem fan-out that was measured
 	// taking 10+ seconds for one page.
+	ids := make(bson.A, len(versions))
+	for i, version := range versions {
+		ids[i] = version.RecordID
+	}
+	metas, err := getVolumeMetas(c, ids)
+	if err != nil {
+		logging.Logger.Error(fmt.Sprintf("Error while querying database for VolumeMetas: %+v", err))
+		return nil, err
+	}
+
 	vos := make([]*vo.VolumeVO, 0, len(versions))
 	for _, version := range versions {
-		meta, err := getVolumeMeta(c, version.RecordID)
-		if err != nil {
-			logging.Logger.Error(fmt.Sprintf("No VolumeMeta found for VolumeVersion record %s: %s", version.RecordID, err.Error()))
-			continue
-		}
+		meta := metas[version.RecordID]
 		if meta == nil {
 			logging.Logger.Error(fmt.Sprintf("No VolumeMeta found for VolumeVersion record %s", version.RecordID))
 			continue
