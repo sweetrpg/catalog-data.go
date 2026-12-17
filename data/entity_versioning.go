@@ -13,6 +13,7 @@ import (
 
 	apiutil "github.com/sweetrpg/api-core.go/util"
 	"github.com/sweetrpg/catalog-objects.go/models"
+	"github.com/sweetrpg/common.go/logging"
 	modelcore "github.com/sweetrpg/model-core.go/models"
 	"github.com/sweetrpg/mongodb.go/database"
 	"go.mongodb.org/mongo-driver/bson"
@@ -311,6 +312,11 @@ func (cfg entityVersioningConfig[T]) getPublished(c context.Context, ids []strin
 	for _, v := range versions {
 		id := cfg.recordID(v)
 		out[id] = metaVersion[T]{Meta: metas[id], Version: v}
+	}
+	for _, pair := range pairs {
+		if id := pair.(bson.D)[0].Value.(string); out[id].Version == nil {
+			logging.Logger.Error(fmt.Sprintf("%s %s: meta points at missing current version %v", cfg.typeName, id, pair.(bson.D)[1].Value))
+		}
 	}
 	return out, nil
 }

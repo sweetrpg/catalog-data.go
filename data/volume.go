@@ -269,6 +269,11 @@ func publishedVolumes(c context.Context, ids []string) (map[string]*vo.VolumeVO,
 	for _, v := range versions {
 		out[v.RecordID] = flattenVolume(c, metas[v.RecordID], v)
 	}
+	for _, pair := range pairs {
+		if id := pair.(bson.D)[0].Value.(string); out[id] == nil {
+			logging.Logger.Error(fmt.Sprintf("volume %s: meta points at missing current version %v", id, pair.(bson.D)[1].Value))
+		}
+	}
 	return out, nil
 }
 

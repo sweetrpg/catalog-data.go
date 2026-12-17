@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +17,9 @@ import (
 	dbconstants "github.com/sweetrpg/mongodb.go/constants"
 	"github.com/sweetrpg/mongodb.go/database"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/event"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 // QueryPushdownTestSuite covers stage 2 of catalog-list-handlers-query-pushdown: the multi-field
@@ -376,16 +380,27 @@ func (suite *QueryPushdownTestSuite) TestQueryVolumesPairsEachRowWithItsOwnMeta(
 	assert.Equal(suite.T(), map[string]string{mk + " One": ids[mk+" One"], mk + " Three": ids[mk+" Three"]}, got)
 }
 
-// findQueries reads the server's running count of find commands.
-func (suite *QueryPushdownTestSuite) findQueries() int64 {
-	var status struct {
-		Opcounters struct {
-			Query int64 `bson:"query"`
-		} `bson:"opcounters"`
+// countFinds runs fn against a client that counts the find commands it sends, so the count is
+// this test's alone and needs no server privileges.
+func (suite *QueryPushdownTestSuite) countFinds(fn func()) int64 {
+	var finds atomic.Int64
+	monitor := &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+		if e.CommandName == "find" {
+			finds.Add(1)
+		}
+	}}
+	client, err := mongo.Connect(suite.T().Context(), options.Client().ApplyURI(os.Getenv("TEST_DB_URI")).SetMonitor(monitor))
+	if !assert.NoError(suite.T(), err) {
+		return 0
 	}
-	err := database.Db.RunCommand(suite.T().Context(), bson.D{{Key: "serverStatus", Value: 1}}).Decode(&status)
-	assert.NoError(suite.T(), err)
-	return status.Opcounters.Query
+	original := database.Db
+	database.Db = client.Database(original.Name())
+	defer func() {
+		database.Db = original
+		_ = client.Disconnect(context.Background())
+	}()
+	fn()
+	return finds.Load()
 }
 
 // A list page costs the same number of queries whatever its size: metas load in one batch, not
@@ -400,11 +415,11 @@ func (suite *QueryPushdownTestSuite) TestListQueryCountDoesNotGrowWithPageSize()
 		assert.NoError(suite.T(), err)
 	}
 	queriesFor := func(list func(limit int) (int, error), limit int) int64 {
-		before := suite.findQueries()
-		rows, err := list(limit)
-		assert.NoError(suite.T(), err)
-		assert.Equal(suite.T(), limit, rows)
-		return suite.findQueries() - before
+		return suite.countFinds(func() {
+			rows, err := list(limit)
+			assert.NoError(suite.T(), err)
+			assert.Equal(suite.T(), limit, rows)
+		})
 	}
 	publishers := func(limit int) (int, error) {
 		rows, err := QueryPublishers(ctx, apiutil.QueryParams{Limit: limit, Filter: regexFilter("name", mk)})
@@ -437,18 +452,17 @@ func (suite *QueryPushdownTestSuite) TestContributionQueryCountDoesNotGrowWithPa
 	}
 	small, large := volumeWith("small", 3), volumeWith("large", 30)
 	queriesFor := func(volumeID string, want int) int64 {
-		before := suite.findQueries()
-		rows, err := QueryContributionsByVolume(ctx, volumeID)
-		after := suite.findQueries()
-		assert.NoError(suite.T(), err)
-		assert.Len(suite.T(), rows, want)
-		for _, row := range rows {
-			if assert.NotNil(suite.T(), row.Person) && assert.NotNil(suite.T(), row.Volume) {
-				assert.Equal(suite.T(), volumeID, row.Volume.ID)
-				assert.Contains(suite.T(), row.Person.Name, mk)
+		return suite.countFinds(func() {
+			rows, err := QueryContributionsByVolume(ctx, volumeID)
+			assert.NoError(suite.T(), err)
+			assert.Len(suite.T(), rows, want)
+			for _, row := range rows {
+				if assert.NotNil(suite.T(), row.Person) && assert.NotNil(suite.T(), row.Volume) {
+					assert.Equal(suite.T(), volumeID, row.Volume.ID)
+					assert.Contains(suite.T(), row.Person.Name, mk)
+				}
 			}
-		}
-		return after - before
+		})
 	}
 
 	assert.Equal(suite.T(), queriesFor(small, 3), queriesFor(large, 30))
