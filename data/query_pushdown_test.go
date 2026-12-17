@@ -375,3 +375,46 @@ func (suite *QueryPushdownTestSuite) TestQueryVolumesPairsEachRowWithItsOwnMeta(
 	}
 	assert.Equal(suite.T(), map[string]string{mk + " One": ids[mk+" One"], mk + " Three": ids[mk+" Three"]}, got)
 }
+
+// findQueries reads the server's running count of find commands.
+func (suite *QueryPushdownTestSuite) findQueries() int64 {
+	var status struct {
+		Opcounters struct {
+			Query int64 `bson:"query"`
+		} `bson:"opcounters"`
+	}
+	err := database.Db.RunCommand(suite.T().Context(), bson.D{{Key: "serverStatus", Value: 1}}).Decode(&status)
+	assert.NoError(suite.T(), err)
+	return status.Opcounters.Query
+}
+
+// A list page costs the same number of queries whatever its size: metas load in one batch, not
+// one per row.
+func (suite *QueryPushdownTestSuite) TestListQueryCountDoesNotGrowWithPageSize() {
+	ctx := suite.T().Context()
+	mk := fmt.Sprintf("qc%d", time.Now().UnixNano())
+	for i := 0; i < 30; i++ {
+		_, err := AddPublisher(ctx, &vo.PublisherVO{Name: fmt.Sprintf("%s %02d", mk, i)})
+		assert.NoError(suite.T(), err)
+		_, err = AddVolume(ctx, &vo.VolumeVO{Title: fmt.Sprintf("%s %02d", mk, i)})
+		assert.NoError(suite.T(), err)
+	}
+	queriesFor := func(list func(limit int) (int, error), limit int) int64 {
+		before := suite.findQueries()
+		rows, err := list(limit)
+		assert.NoError(suite.T(), err)
+		assert.Equal(suite.T(), limit, rows)
+		return suite.findQueries() - before
+	}
+	publishers := func(limit int) (int, error) {
+		rows, err := QueryPublishers(ctx, apiutil.QueryParams{Limit: limit, Filter: regexFilter("name", mk)})
+		return len(rows), err
+	}
+	volumes := func(limit int) (int, error) {
+		rows, err := QueryVolumes(ctx, apiutil.QueryParams{Limit: limit, Filter: []apiutil.Filter{{Field: "q", Value: []string{mk}}}})
+		return len(rows), err
+	}
+
+	assert.Equal(suite.T(), queriesFor(publishers, 3), queriesFor(publishers, 30), "publishers")
+	assert.Equal(suite.T(), queriesFor(volumes, 3), queriesFor(volumes, 30), "volumes")
+}
