@@ -246,6 +246,32 @@ func GetVolume(c context.Context, id string) (*vo.VolumeVO, error) {
 	return flattenVolume(c, meta, version), nil
 }
 
+// publishedVolumes resolves ids to their published volumes in two queries, keyed by ID.
+func publishedVolumes(c context.Context, ids []string) (map[string]*vo.VolumeVO, error) {
+	out := make(map[string]*vo.VolumeVO, len(ids))
+	metas, err := getVolumeMetas(c, distinctIDs(ids))
+	if err != nil {
+		return nil, err
+	}
+	var pairs bson.A
+	for id, meta := range metas {
+		if isPublished(meta.CurrentVersion) {
+			pairs = append(pairs, bson.D{{Key: "record_id", Value: id}, {Key: "version", Value: meta.CurrentVersion}})
+		}
+	}
+	if len(pairs) == 0 {
+		return out, nil
+	}
+	versions, err := database.Query[models.VolumeVersion](volumeVersionCollection, bson.D{{Key: "$or", Value: pairs}}, nil, nil, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range versions {
+		out[v.RecordID] = flattenVolume(c, metas[v.RecordID], v)
+	}
+	return out, nil
+}
+
 // relationIDs extracts each element's ID from a pointer-slice relationship field - the
 // counterpart to the *ByIDs functions below, which resolve IDs back into VOs. Both directions
 // live here rather than using util.Map (which always dereferences into a value slice) since

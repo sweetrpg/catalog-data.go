@@ -418,3 +418,38 @@ func (suite *QueryPushdownTestSuite) TestListQueryCountDoesNotGrowWithPageSize()
 	assert.Equal(suite.T(), queriesFor(publishers, 3), queriesFor(publishers, 30), "publishers")
 	assert.Equal(suite.T(), queriesFor(volumes, 3), queriesFor(volumes, 30), "volumes")
 }
+
+// Resolving each contribution's person and volume takes a fixed number of queries per page, and
+// every row still carries its own person and volume.
+func (suite *QueryPushdownTestSuite) TestContributionQueryCountDoesNotGrowWithPageSize() {
+	ctx := suite.T().Context()
+	mk := fmt.Sprintf("qk%d", time.Now().UnixNano())
+	volumeWith := func(title string, credits int) string {
+		volume, err := AddVolume(ctx, &vo.VolumeVO{Title: mk + " " + title})
+		assert.NoError(suite.T(), err)
+		for i := 0; i < credits; i++ {
+			person, err := AddPerson(ctx, &vo.PersonVO{Name: fmt.Sprintf("%s %s %02d", mk, title, i)})
+			assert.NoError(suite.T(), err)
+			_, err = AddContribution(ctx, *person, *volume, "Author", "tester")
+			assert.NoError(suite.T(), err)
+		}
+		return *volume
+	}
+	small, large := volumeWith("small", 3), volumeWith("large", 30)
+	queriesFor := func(volumeID string, want int) int64 {
+		before := suite.findQueries()
+		rows, err := QueryContributionsByVolume(ctx, volumeID)
+		after := suite.findQueries()
+		assert.NoError(suite.T(), err)
+		assert.Len(suite.T(), rows, want)
+		for _, row := range rows {
+			if assert.NotNil(suite.T(), row.Person) && assert.NotNil(suite.T(), row.Volume) {
+				assert.Equal(suite.T(), volumeID, row.Volume.ID)
+				assert.Contains(suite.T(), row.Person.Name, mk)
+			}
+		}
+		return after - before
+	}
+
+	assert.Equal(suite.T(), queriesFor(small, 3), queriesFor(large, 30))
+}

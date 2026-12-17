@@ -287,6 +287,47 @@ func (cfg entityVersioningConfig[T]) getMetas(c context.Context, ids bson.A) (ma
 	return out, nil
 }
 
+// getPublished loads each id's meta and current version in two queries, keyed by ID. Ids that
+// are missing or not yet published are left out.
+func (cfg entityVersioningConfig[T]) getPublished(c context.Context, ids []string) (map[string]metaVersion[T], error) {
+	out := make(map[string]metaVersion[T], len(ids))
+	metas, err := cfg.getMetas(c, distinctIDs(ids))
+	if err != nil {
+		return nil, err
+	}
+	var pairs bson.A
+	for id, meta := range metas {
+		if isPublished(meta.CurrentVersion) {
+			pairs = append(pairs, bson.D{{Key: "record_id", Value: id}, {Key: "version", Value: meta.CurrentVersion}})
+		}
+	}
+	if len(pairs) == 0 {
+		return out, nil
+	}
+	versions, err := database.Query[T](cfg.versionCollection, bson.D{{Key: "$or", Value: pairs}}, nil, nil, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range versions {
+		id := cfg.recordID(v)
+		out[id] = metaVersion[T]{Meta: metas[id], Version: v}
+	}
+	return out, nil
+}
+
+// distinctIDs returns ids without duplicates or blanks, as a bson array for an $in filter.
+func distinctIDs(ids []string) bson.A {
+	seen := make(map[string]bool, len(ids))
+	out := make(bson.A, 0, len(ids))
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func (cfg entityVersioningConfig[T]) getVersion(c context.Context, recordID string, version int) (*T, error) {
 	filter := bson.D{{Key: "record_id", Value: recordID}, {Key: "version", Value: version}}
 	results, err := database.Query[T](cfg.versionCollection, filter, nil, nil, 0, 1)
