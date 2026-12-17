@@ -162,12 +162,18 @@ func (cfg entityVersioningConfig[T]) query(c context.Context, params apiutil.Que
 		return nil, err
 	}
 
+	ids := make(bson.A, len(versions))
+	for i, v := range versions {
+		ids[i] = cfg.recordID(v)
+	}
+	metas, err := cfg.getMetas(c, ids)
+	if err != nil {
+		return nil, err
+	}
+
 	out := make([]metaVersion[T], 0, len(versions))
 	for _, v := range versions {
-		meta, err := cfg.getMeta(c, cfg.recordID(v))
-		if err != nil {
-			return nil, err
-		}
+		meta := metas[cfg.recordID(v)]
 		if meta == nil || meta.DeletedAt != nil {
 			continue
 		}
@@ -262,6 +268,23 @@ func (cfg entityVersioningConfig[T]) getMeta(c context.Context, id string) (*mod
 		return nil, nil
 	}
 	return results[0], nil
+}
+
+// getMetas loads the meta records for ids in one query, keyed by ID. A list page would otherwise
+// pay one database round trip per row.
+func (cfg entityVersioningConfig[T]) getMetas(c context.Context, ids bson.A) (map[string]*models.EntityMeta, error) {
+	out := make(map[string]*models.EntityMeta, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	results, err := database.Query[models.EntityMeta](cfg.metaCollection, bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}, nil, nil, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range results {
+		out[m.ID] = m
+	}
+	return out, nil
 }
 
 func (cfg entityVersioningConfig[T]) getVersion(c context.Context, recordID string, version int) (*T, error) {

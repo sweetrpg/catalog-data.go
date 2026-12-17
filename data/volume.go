@@ -481,13 +481,19 @@ func QueryVolumes(c context.Context, params apiutil.QueryParams) ([]*vo.VolumeVO
 	// flattenVolume -> systemsFromTitles), so serving a page of volumes makes no
 	// game-systems-api call. This replaced a per-volume GetSystem fan-out that was measured
 	// taking 10+ seconds for one page.
+	ids := make(bson.A, len(versions))
+	for i, version := range versions {
+		ids[i] = version.RecordID
+	}
+	metas, err := getVolumeMetas(c, ids)
+	if err != nil {
+		logging.Logger.Error(fmt.Sprintf("Error while querying database for VolumeMetas: %+v", err))
+		return nil, err
+	}
+
 	vos := make([]*vo.VolumeVO, 0, len(versions))
 	for _, version := range versions {
-		meta, err := getVolumeMeta(c, version.RecordID)
-		if err != nil {
-			logging.Logger.Error(fmt.Sprintf("No VolumeMeta found for VolumeVersion record %s: %s", version.RecordID, err.Error()))
-			continue
-		}
+		meta := metas[version.RecordID]
 		if meta == nil {
 			logging.Logger.Error(fmt.Sprintf("No VolumeMeta found for VolumeVersion record %s", version.RecordID))
 			continue

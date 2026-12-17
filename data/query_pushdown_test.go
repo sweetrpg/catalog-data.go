@@ -331,3 +331,47 @@ func (suite *QueryPushdownTestSuite) TestDescendingSortVolumesByPrefixedTitle() 
 func TestQueryPushdownTestSuite(t *testing.T) {
 	suite.Run(t, new(QueryPushdownTestSuite))
 }
+
+// Metas are loaded as one batch per page; each row must still pair with its own record's meta,
+// and a soft-deleted record must stay out of the page.
+func (suite *QueryPushdownTestSuite) TestQueryPublishersPairsEachRowWithItsOwnMeta() {
+	ctx := suite.T().Context()
+	mk := fmt.Sprintf("bm%d", time.Now().UnixNano())
+	ids := map[string]string{}
+	for _, n := range []string{mk + " Alpha", mk + " Bravo", mk + " Charlie"} {
+		id, err := AddPublisher(ctx, &vo.PublisherVO{Name: n})
+		assert.NoError(suite.T(), err)
+		ids[n] = *id
+	}
+	assert.NoError(suite.T(), SoftDeletePublisher(ctx, ids[mk+" Bravo"], "tester"))
+
+	results, err := QueryPublishers(ctx, apiutil.QueryParams{Limit: 200, Filter: regexFilter("name", mk)})
+
+	assert.NoError(suite.T(), err)
+	got := map[string]string{}
+	for _, r := range results {
+		got[r.Name] = r.ID
+	}
+	assert.Equal(suite.T(), map[string]string{mk + " Alpha": ids[mk+" Alpha"], mk + " Charlie": ids[mk+" Charlie"]}, got)
+}
+
+func (suite *QueryPushdownTestSuite) TestQueryVolumesPairsEachRowWithItsOwnMeta() {
+	ctx := suite.T().Context()
+	mk := fmt.Sprintf("bv%d", time.Now().UnixNano())
+	ids := map[string]string{}
+	for _, n := range []string{mk + " One", mk + " Two", mk + " Three"} {
+		id, err := AddVolume(ctx, &vo.VolumeVO{Title: n})
+		assert.NoError(suite.T(), err)
+		ids[n] = *id
+	}
+	assert.NoError(suite.T(), SoftDeleteVolume(ctx, ids[mk+" Two"], "tester"))
+
+	results, err := QueryVolumes(ctx, apiutil.QueryParams{Limit: 200, Filter: []apiutil.Filter{{Field: "q", Value: []string{mk}}}})
+
+	assert.NoError(suite.T(), err)
+	got := map[string]string{}
+	for _, r := range results {
+		got[r.Title] = r.ID
+	}
+	assert.Equal(suite.T(), map[string]string{mk + " One": ids[mk+" One"], mk + " Three": ids[mk+" Three"]}, got)
+}
