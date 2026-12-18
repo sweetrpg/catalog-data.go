@@ -13,6 +13,7 @@ import (
 
 	apiutil "github.com/sweetrpg/api-core.go/util"
 	"github.com/sweetrpg/catalog-objects.go/models"
+	"github.com/sweetrpg/common.go/logging"
 	modelcore "github.com/sweetrpg/model-core.go/models"
 	"github.com/sweetrpg/mongodb.go/database"
 	"go.mongodb.org/mongo-driver/bson"
@@ -162,12 +163,18 @@ func (cfg entityVersioningConfig[T]) query(c context.Context, params apiutil.Que
 		return nil, err
 	}
 
+	ids := make(bson.A, len(versions))
+	for i, v := range versions {
+		ids[i] = cfg.recordID(v)
+	}
+	metas, err := cfg.getMetas(c, ids)
+	if err != nil {
+		return nil, err
+	}
+
 	out := make([]metaVersion[T], 0, len(versions))
 	for _, v := range versions {
-		meta, err := cfg.getMeta(c, cfg.recordID(v))
-		if err != nil {
-			return nil, err
-		}
+		meta := metas[cfg.recordID(v)]
 		if meta == nil || meta.DeletedAt != nil {
 			continue
 		}
@@ -262,6 +269,69 @@ func (cfg entityVersioningConfig[T]) getMeta(c context.Context, id string) (*mod
 		return nil, nil
 	}
 	return results[0], nil
+}
+
+// getMetas loads the meta records for ids in one query, keyed by ID. A list page would otherwise
+// pay one database round trip per row.
+func (cfg entityVersioningConfig[T]) getMetas(c context.Context, ids bson.A) (map[string]*models.EntityMeta, error) {
+	out := make(map[string]*models.EntityMeta, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	results, err := database.Query[models.EntityMeta](cfg.metaCollection, bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}, nil, nil, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range results {
+		out[m.ID] = m
+	}
+	return out, nil
+}
+
+// getPublished loads each id's meta and current version in two queries, keyed by ID. Ids that
+// are missing or not yet published are left out.
+func (cfg entityVersioningConfig[T]) getPublished(c context.Context, ids []string) (map[string]metaVersion[T], error) {
+	out := make(map[string]metaVersion[T], len(ids))
+	metas, err := cfg.getMetas(c, distinctIDs(ids))
+	if err != nil {
+		return nil, err
+	}
+	var pairs bson.A
+	for id, meta := range metas {
+		if isPublished(meta.CurrentVersion) {
+			pairs = append(pairs, bson.D{{Key: "record_id", Value: id}, {Key: "version", Value: meta.CurrentVersion}})
+		}
+	}
+	if len(pairs) == 0 {
+		return out, nil
+	}
+	versions, err := database.Query[T](cfg.versionCollection, bson.D{{Key: "$or", Value: pairs}}, nil, nil, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range versions {
+		id := cfg.recordID(v)
+		out[id] = metaVersion[T]{Meta: metas[id], Version: v}
+	}
+	for _, pair := range pairs {
+		if id := pair.(bson.D)[0].Value.(string); out[id].Version == nil {
+			logging.Logger.Error(fmt.Sprintf("%s %s: meta points at missing current version %v", cfg.typeName, id, pair.(bson.D)[1].Value))
+		}
+	}
+	return out, nil
+}
+
+// distinctIDs returns ids without duplicates or blanks, as a bson array for an $in filter.
+func distinctIDs(ids []string) bson.A {
+	seen := make(map[string]bool, len(ids))
+	out := make(bson.A, 0, len(ids))
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func (cfg entityVersioningConfig[T]) getVersion(c context.Context, recordID string, version int) (*T, error) {

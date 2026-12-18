@@ -119,6 +119,19 @@ func GetPerson(c context.Context, id string) (*vo.PersonVO, error) {
 	return flattenPerson(meta, version), nil
 }
 
+// publishedPersons resolves ids to their published persons in two queries, keyed by ID.
+func publishedPersons(c context.Context, ids []string) (map[string]*vo.PersonVO, error) {
+	found, err := personVersioning.getPublished(c, ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]*vo.PersonVO, len(found))
+	for id, mv := range found {
+		out[id] = flattenPerson(mv.Meta, mv.Version)
+	}
+	return out, nil
+}
+
 // UpdatePerson creates a new version of the person rather than mutating in place.
 func UpdatePerson(c context.Context, id string, person *vo.PersonVO, state models.VersionState) (*vo.PersonVersionVO, error) {
 	version := personVersionFields(person)

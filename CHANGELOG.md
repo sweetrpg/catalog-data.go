@@ -1,4 +1,16 @@
 
+## 0.30.0 - 2026-12-18
+
+### Added
+- Index contributions by volume and person
+
+
+### Fixed
+- Load list-page metas in one query instead of one per row
+- Resolve a contributions page's persons and volumes in batches
+
+
+
 ## 0.29.0 - 2026-12-11
 
 ### Added
