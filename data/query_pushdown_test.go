@@ -467,3 +467,41 @@ func (suite *QueryPushdownTestSuite) TestContributionQueryCountDoesNotGrowWithPa
 
 	assert.Equal(suite.T(), queriesFor(small, 3), queriesFor(large, 30))
 }
+
+// A volume list page loads its publishers, studios and licenses in a fixed number of queries
+// however many volumes it has, and each volume still gets its own.
+func (suite *QueryPushdownTestSuite) TestVolumeListQueryCountDoesNotGrowWithPageSize() {
+	ctx := suite.T().Context()
+	mk := fmt.Sprintf("vr%d", time.Now().UnixNano())
+	publisher, err := AddPublisher(ctx, &vo.PublisherVO{Name: mk + " Press"})
+	assert.NoError(suite.T(), err)
+	studio, err := AddStudio(ctx, &vo.StudioVO{Name: mk + " Studio"})
+	assert.NoError(suite.T(), err)
+	license, err := AddLicense(ctx, &vo.LicenseVO{Title: mk + " License"})
+	assert.NoError(suite.T(), err)
+	for i := 0; i < 30; i++ {
+		_, err := AddVolume(ctx, &vo.VolumeVO{
+			Title:      fmt.Sprintf("%s %02d", mk, i),
+			Publishers: []*vo.PublisherVO{{ID: *publisher}},
+			Studios:    []*vo.StudioVO{{ID: *studio}},
+			Licenses:   []*vo.LicenseVO{{ID: *license}},
+		})
+		assert.NoError(suite.T(), err)
+	}
+	queriesFor := func(limit int) int64 {
+		return suite.countFinds(func() {
+			rows, err := QueryVolumes(ctx, apiutil.QueryParams{Limit: limit, Filter: []apiutil.Filter{{Field: "q", Value: []string{mk}}}})
+			assert.NoError(suite.T(), err)
+			assert.Len(suite.T(), rows, limit)
+			for _, row := range rows {
+				if assert.Len(suite.T(), row.Publishers, 1) && assert.Len(suite.T(), row.Studios, 1) && assert.Len(suite.T(), row.Licenses, 1) {
+					assert.Equal(suite.T(), *publisher, row.Publishers[0].ID)
+					assert.Equal(suite.T(), *studio, row.Studios[0].ID)
+					assert.Equal(suite.T(), *license, row.Licenses[0].ID)
+				}
+			}
+		})
+	}
+
+	assert.Equal(suite.T(), queriesFor(3), queriesFor(30))
+}

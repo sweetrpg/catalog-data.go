@@ -266,8 +266,12 @@ func publishedVolumes(c context.Context, ids []string) (map[string]*vo.VolumeVO,
 	if err != nil {
 		return nil, err
 	}
+	relations, err := resolveRelationsForPage(c, versions)
+	if err != nil {
+		return nil, err
+	}
 	for _, v := range versions {
-		out[v.RecordID] = flattenVolume(c, metas[v.RecordID], v)
+		out[v.RecordID] = relations.flatten(metas[v.RecordID], v)
 	}
 	for _, pair := range pairs {
 		if id := pair.(bson.D)[0].Value.(string); out[id] == nil {
@@ -372,6 +376,12 @@ func resolveVolumeRelations(c context.Context, publisherIds, studioIds, licenseI
 // soft-deleted (PADR-0001).
 func flattenVolume(c context.Context, meta *models.VolumeMeta, version *models.VolumeVersion) *vo.VolumeVO {
 	publishers, studios, licenses := resolveVolumeRelations(c, version.PublisherIds, version.StudioIds, version.LicenseIds)
+	return buildVolume(meta, version, publishers, studios, licenses)
+}
+
+// buildVolume assembles a VolumeVO from a meta, its version, and already-resolved relations.
+func buildVolume(meta *models.VolumeMeta, version *models.VolumeVersion,
+	publishers []*vo.PublisherVO, studios []*vo.StudioVO, licenses []*vo.LicenseVO) *vo.VolumeVO {
 
 	return &vo.VolumeVO{
 		ID:             meta.ID,
@@ -522,6 +532,11 @@ func QueryVolumes(c context.Context, params apiutil.QueryParams) ([]*vo.VolumeVO
 		return nil, err
 	}
 
+	relations, err := resolveRelationsForPage(c, versions)
+	if err != nil {
+		return nil, err
+	}
+
 	vos := make([]*vo.VolumeVO, 0, len(versions))
 	for _, version := range versions {
 		meta := metas[version.RecordID]
@@ -532,7 +547,7 @@ func QueryVolumes(c context.Context, params apiutil.QueryParams) ([]*vo.VolumeVO
 		if meta.DeletedAt != nil {
 			continue
 		}
-		vos = append(vos, flattenVolume(c, meta, version))
+		vos = append(vos, relations.flatten(meta, version))
 	}
 
 	logging.Logger.Debug("returning volume value objects", "vos", vos)

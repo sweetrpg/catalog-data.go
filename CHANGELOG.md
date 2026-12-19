@@ -1,4 +1,11 @@
 
+## 0.30.1 - 2026-12-19
+
+### Fixed
+- Resolve a volume page's publishers, studios and licenses in batches
+
+
+
 ## 0.30.0 - 2026-12-18
 
 ### Added
