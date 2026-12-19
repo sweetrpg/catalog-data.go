@@ -505,3 +505,41 @@ func (suite *QueryPushdownTestSuite) TestVolumeListQueryCountDoesNotGrowWithPage
 
 	assert.Equal(suite.T(), queriesFor(3), queriesFor(30))
 }
+
+// GetVolume (one record) and QueryVolumes (a page) assemble volumes by different paths; they must
+// agree, including link order and the omission of a link to a record that isn't published.
+func (suite *QueryPushdownTestSuite) TestGetVolumeAndQueryVolumesAgree() {
+	ctx := suite.T().Context()
+	mk := fmt.Sprintf("pr%d", time.Now().UnixNano())
+	first, err := AddPublisher(ctx, &vo.PublisherVO{Name: mk + " First Press"})
+	assert.NoError(suite.T(), err)
+	second, err := AddPublisher(ctx, &vo.PublisherVO{Name: mk + " Second Press"})
+	assert.NoError(suite.T(), err)
+	unpublished, err := AddPendingPublisher(ctx, &vo.PublisherVO{Name: mk + " Pending Press"}, "auth0|parity-owner")
+	assert.NoError(suite.T(), err)
+	studio, err := AddStudio(ctx, &vo.StudioVO{Name: mk + " Studio"})
+	assert.NoError(suite.T(), err)
+	license, err := AddLicense(ctx, &vo.LicenseVO{Title: mk + " License"})
+	assert.NoError(suite.T(), err)
+	id, err := AddVolume(ctx, &vo.VolumeVO{
+		Title:      mk + " Volume",
+		Publishers: []*vo.PublisherVO{{ID: *second}, {ID: *unpublished}, {ID: *first}},
+		Studios:    []*vo.StudioVO{{ID: *studio}},
+		Licenses:   []*vo.LicenseVO{{ID: *license}},
+	})
+	assert.NoError(suite.T(), err)
+
+	single, err := GetVolume(ctx, *id)
+	assert.NoError(suite.T(), err)
+	page, err := QueryVolumes(ctx, apiutil.QueryParams{Limit: 10, Filter: []apiutil.Filter{{Field: "q", Value: []string{mk}}}})
+	assert.NoError(suite.T(), err)
+
+	if assert.Len(suite.T(), page, 1) && assert.NotNil(suite.T(), single) {
+		assert.Equal(suite.T(), single, page[0])
+		var order []string
+		for _, p := range page[0].Publishers {
+			order = append(order, p.ID)
+		}
+		assert.Equal(suite.T(), []string{*second, *first}, order, "link order kept, unpublished link left out")
+	}
+}
