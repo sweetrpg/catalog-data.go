@@ -2,15 +2,18 @@ package data
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/sweetrpg/catalog-objects.go/vo"
 	"github.com/sweetrpg/common.go/logging"
 	dbconstants "github.com/sweetrpg/mongodb.go/constants"
 	"github.com/sweetrpg/mongodb.go/database"
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/event"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -21,6 +24,21 @@ func setupCountsDB(t *testing.T) {
 	_ = os.Setenv(dbconstants.DB_URI, os.Getenv("TEST_DB_URI"))
 	logging.Init()
 	database.SetupDatabase()
+}
+
+// addCountedPublisher submits a pending publisher and removes its rows when the test ends, so
+// reruns on a persistent database start from the same totals.
+func addCountedPublisher(t *testing.T, name, owner string) {
+	t.Helper()
+	id, err := AddPendingPublisher(t.Context(), &vo.PublisherVO{Name: name}, owner)
+	assert.NoError(t, err)
+	if id == nil {
+		return
+	}
+	t.Cleanup(func() {
+		_, _ = database.Db.Collection(publisherMetaCollection).DeleteOne(context.Background(), bson.M{"_id": *id})
+		_, _ = database.Db.Collection(publisherVersionCollection).DeleteMany(context.Background(), bson.M{"record_id": *id})
+	})
 }
 
 func TestCountPendingMatchesTheListTotalsAndRisesWithASubmission(t *testing.T) {
@@ -35,8 +53,7 @@ func TestCountPendingMatchesTheListTotalsAndRisesWithASubmission(t *testing.T) {
 	assert.Equal(t, publisherTotal, before.Publisher)
 	assert.Equal(t, volumeTotal, before.Volume)
 
-	_, err = AddPendingPublisher(t.Context(), &vo.PublisherVO{Name: "Counted Pending Press"}, "auth0|counts-owner")
-	assert.NoError(t, err)
+	addCountedPublisher(t, "Counted Pending Press", "auth0|counts-owner")
 
 	after, err := CountPending(t.Context(), reviewer)
 	assert.NoError(t, err)
@@ -46,18 +63,16 @@ func TestCountPendingMatchesTheListTotalsAndRisesWithASubmission(t *testing.T) {
 
 func TestCountPendingScopesANonReviewerToTheirOwn(t *testing.T) {
 	setupCountsDB(t)
-	owner := "auth0|counts-scoped-owner"
-	_, err := AddPendingPublisher(t.Context(), &vo.PublisherVO{Name: "Scoped Count Press"}, owner)
-	assert.NoError(t, err)
-	_, err = AddPendingPublisher(t.Context(), &vo.PublisherVO{Name: "Someone Else Press"}, "auth0|counts-other")
-	assert.NoError(t, err)
+	owner := fmt.Sprintf("auth0|counts-scoped-%d", time.Now().UnixNano())
+	addCountedPublisher(t, "Scoped Count Press", owner)
+	addCountedPublisher(t, "Someone Else Press", owner+"-other")
 
 	own, err := CountPending(t.Context(), VersionReader{UserID: owner})
 	assert.NoError(t, err)
-	_, err = CountPending(t.Context(), VersionReader{})
+	_, noIDErr := CountPending(t.Context(), VersionReader{})
 
 	assert.Equal(t, int64(1), own.Publisher)
-	assert.ErrorIs(t, err, ErrSubmitterRequired)
+	assert.ErrorIs(t, noIDErr, ErrSubmitterRequired)
 }
 
 func TestCountPendingReadsNoRecords(t *testing.T) {
