@@ -46,6 +46,7 @@ func (cfg entityVersioningConfig[T]) addPendingEntity(c context.Context, entity 
 	lc.State = models.VersionStateSubmitted
 	lc.BaseVersion = nil
 	lc.SubmittedBy = submittedBy
+	lc.SubmittedByName = submitterNameFor(c, submittedBy)
 	lc.SubmittedAt = now
 	lc.SubmissionID = submissionIDFor(c)
 
@@ -177,6 +178,7 @@ func AddPendingVolumeWithCredits(c context.Context, volume *vo.VolumeVO, submitt
 	version.State = models.VersionStateSubmitted
 	version.BaseVersion = nil
 	version.SubmittedBy = submittedBy
+	version.SubmittedByName = submitterNameFor(c, submittedBy)
 	version.SubmittedAt = now
 	version.SubmissionID = submissionIDFor(c)
 	if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, version); err != nil {

@@ -55,6 +55,7 @@ func AddVolume(c context.Context, volume *vo.VolumeVO) (*string, error) {
 	version.State = models.VersionStateLive
 	version.BaseVersion = nil
 	version.SubmittedBy = volume.CreatedBy
+	version.SubmittedByName = submitterNameFor(c, volume.CreatedBy)
 	version.SubmittedAt = now
 	if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, version); err != nil {
 		logging.Logger.Error("Error while inserting VolumeVersion object", "error", err)
@@ -147,6 +148,7 @@ func createVolumeVersion(c context.Context, id string, volume *vo.VolumeVO, stat
 	newVersion.State = state
 	newVersion.BaseVersion = &baseVersion
 	newVersion.SubmittedBy = submittedBy
+	newVersion.SubmittedByName = submitterNameFor(c, submittedBy)
 	newVersion.SubmittedAt = submittedAt
 	newVersion.SubmissionID = ""
 	if state == models.VersionStateSubmitted {
@@ -436,6 +438,7 @@ func volumeVersionModelToVO(c context.Context, version *models.VolumeVersion) *v
 		State:                vo.VersionState(version.State),
 		BaseVersion:          version.BaseVersion,
 		SubmittedBy:          version.SubmittedBy,
+		SubmittedByName:      version.SubmittedByName,
 		SubmittedAt:          version.SubmittedAt,
 		ReviewedBy:           version.ReviewedBy,
 		ReviewedAt:           version.ReviewedAt,

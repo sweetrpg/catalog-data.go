@@ -21,7 +21,7 @@ var ErrWrongState = errors.New("submission is not in a state that allows this")
 // reservedResubmitFields can't be overridden by a resubmission's changes.
 var reservedResubmitFields = map[string]bool{
 	"_id": true, "record_id": true, "version": true, "state": true, "base_version": true,
-	"submitted_by": true, "submitted_at": true, "submission_id": true, "reviewed_by": true,
+	"submitted_by": true, "submitted_by_name": true, "submitted_at": true, "submission_id": true, "reviewed_by": true,
 	"reviewed_at": true, "review_note": true, "resulting_version": true, "claim": true,
 	"base_credits": true, "accept_record": true, "bundle_token": true, "resubmitted_from": true, "resubmitted_to": true,
 }

@@ -61,7 +61,7 @@ func personVersionToVO(version *models.PersonVersion) *vo.PersonVersionVO {
 		Tags:       modelcoreutil.FromTagModels(version.Tags),
 		VersionLifecycleVO: vo.VersionLifecycleVO{
 			State: vo.VersionState(version.State), BaseVersion: version.BaseVersion,
-			SubmittedBy: version.SubmittedBy, SubmittedAt: version.SubmittedAt,
+			SubmittedBy: version.SubmittedBy, SubmittedByName: version.SubmittedByName, SubmittedAt: version.SubmittedAt,
 			ReviewedBy: version.ReviewedBy, ReviewedAt: version.ReviewedAt,
 			ReviewNote: version.ReviewNote, ResultingVersion: version.ResultingVersion, SubmissionID: version.SubmissionID,
 		},

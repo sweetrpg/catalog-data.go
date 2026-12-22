@@ -190,6 +190,7 @@ func asDerivedVersion(v *models.VolumeVersion, number, baseVersion int, actingUs
 	v.State = models.VersionStateArchived
 	v.BaseVersion = &baseVersion
 	v.SubmittedBy = actingUserID
+	v.SubmittedByName = "" // the copy keeps the previous submitter's name; the acting user's isn't known here
 	v.SubmittedAt = time.Now()
 	v.ReviewedBy, v.ReviewedAt, v.ReviewNote, v.ResultingVersion = nil, nil, nil, nil
 	v.StagedCoverAssetId, v.StagedSampleAssetIds = nil, nil
