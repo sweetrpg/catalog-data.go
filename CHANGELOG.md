@@ -1,4 +1,11 @@
 
+## 0.31.0 - 2026-12-22
+
+### Added
+- Count pending submissions per type without reading records
+
+
+
 ## 0.30.1 - 2026-12-19
 
 ### Fixed
