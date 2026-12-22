@@ -1,4 +1,16 @@
 
+## 0.32.0 - 2026-12-22
+
+### Added
+- Snapshot the submitter's display name on submitted versions
+- Bump catalog-objects.go to v0.10.0
+
+
+### Fixed
+- Keep the submitter name out of derived copies and resubmit patches
+
+
+
 ## 0.31.0 - 2026-12-22
 
 ### Added
