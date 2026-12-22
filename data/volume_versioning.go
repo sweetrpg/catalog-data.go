@@ -483,6 +483,7 @@ func acceptVolumeVersion(c context.Context, id string, version int, selectedFiel
 	derived.State = models.VersionStateArchived // live only after the pointer moves
 	derived.BaseVersion = &meta.CurrentVersion
 	derived.SubmittedBy = submitted.SubmittedBy
+	derived.SubmittedByName = submitted.SubmittedByName
 	derived.SubmittedAt = now
 	derived.ReviewedBy = &reviewedBy
 	derived.ReviewedAt = &now

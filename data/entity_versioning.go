@@ -420,6 +420,7 @@ func (cfg entityVersioningConfig[T]) addEntity(c context.Context, entity *T, cre
 	lc.State = models.VersionStateLive
 	lc.BaseVersion = nil
 	lc.SubmittedBy = createdBy
+	lc.SubmittedByName = submitterNameFor(c, createdBy)
 	lc.SubmittedAt = now
 
 	if _, err := database.Insert[T](cfg.versionCollection, *entity); err != nil {
@@ -460,6 +461,7 @@ func (cfg entityVersioningConfig[T]) createVersionWithSubmission(c context.Conte
 	lc.State = state
 	lc.BaseVersion = &baseVersion
 	lc.SubmittedBy = submittedBy
+	lc.SubmittedByName = submitterNameFor(c, submittedBy)
 	lc.SubmittedAt = submittedAt
 	lc.SubmissionID = ""
 	if state == models.VersionStateSubmitted {
@@ -620,6 +622,7 @@ func (cfg entityVersioningConfig[T]) acceptVersion(c context.Context, id string,
 	derivedLC.State = models.VersionStateLive
 	derivedLC.BaseVersion = &meta.CurrentVersion
 	derivedLC.SubmittedBy = submittedLC.SubmittedBy
+	derivedLC.SubmittedByName = submittedLC.SubmittedByName
 	derivedLC.SubmittedAt = now
 	derivedLC.ReviewedBy = &reviewedBy
 	derivedLC.ReviewedAt = &now
