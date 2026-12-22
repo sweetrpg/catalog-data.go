@@ -65,8 +65,10 @@ func MigrateVolumes(c context.Context) (int, error) {
 			Tags:           v.Tags,
 			State:          models.VersionStateLive,
 			BaseVersion:    nil,
-			SubmittedBy:    v.UpdatedBy,
-			SubmittedAt:    v.UpdatedAt,
+			// SubmittedByName stays empty on purpose: it is a snapshot taken at submission, and
+			// migrated volumes predate it.
+			SubmittedBy: v.UpdatedBy,
+			SubmittedAt: v.UpdatedAt,
 		}
 		if _, err := database.Insert[models.VolumeVersion](volumeVersionCollection, version); err != nil {
 			logging.Logger.Error("MigrateVolumes: insert version", "id", v.ID, "error", err)

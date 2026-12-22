@@ -819,6 +819,8 @@ func migrateEntity[Old any, New any](c context.Context, cfg migrationConfig[Old,
 		lc.State = models.VersionStateLive
 		lc.BaseVersion = nil
 		lc.SubmittedBy = aud.UpdatedBy
+		// Migrated records have no submitter name: it is a snapshot taken at submission, and
+		// these predate it, so SubmittedByName stays empty on purpose.
 		lc.SubmittedAt = aud.UpdatedAt
 		if _, err := database.Insert[New](cfg.versioning.versionCollection, version); err != nil {
 			return migrated, fmt.Errorf("migrate %s: insert version for %s: %w", cfg.oldCollection, id, err)

@@ -139,6 +139,14 @@ func derivedDoc(c context.Context, ct combinedType, plan *combinedPlanDoc, res *
 		}
 	}
 	now := time.Now()
+	resetToDerived(raw, plan, now)
+	raw["reviewed_by"], raw["reviewed_at"] = plan.Reviewer, now
+	return raw, nil
+}
+
+// resetToDerived turns a copy of the current version's document into the derived version: it
+// drops the review and submission bookkeeping and the submitter, including the submitter's name.
+func resetToDerived(raw bson.M, plan *combinedPlanDoc, now time.Time) {
 	for _, k := range []string{"review_note", "resulting_version", "claim", "accept_record", "submission_id", "resubmitted_from", "resubmitted_to",
 		"outcome", "staged_cover_asset_id", "staged_sample_asset_ids", "staged_cover_digest", "staged_sample_digests"} {
 		delete(raw, k)
@@ -146,8 +154,6 @@ func derivedDoc(c context.Context, ct combinedType, plan *combinedPlanDoc, res *
 	raw["_id"], raw["version"], raw["state"] = plan.ID+"-d", plan.To, string(models.VersionStateArchived)
 	raw["base_version"], raw["submitted_by"], raw["submitted_at"] = plan.From, "", now
 	delete(raw, "submitted_by_name")
-	raw["reviewed_by"], raw["reviewed_at"] = plan.Reviewer, now
-	return raw, nil
 }
 
 func listValues[T any](l *slotList) []T {
