@@ -47,6 +47,9 @@ type DraftReservation struct {
 	SlotID    string    `bson:"slot_id"`
 	ExpiresAt time.Time `bson:"expires_at"`
 	CreatedAt time.Time `bson:"created_at"`
+	// LastSavedAt is set by RenewDraft only, the call a save makes: never at creation and never by
+	// reserving again. Nil means no save has happened.
+	LastSavedAt *time.Time `bson:"last_saved_at,omitempty"`
 	// ClaimedAt is set while a submission is being made from the draft; see ContextForDraft.
 	ClaimedAt  *time.Time `bson:"claimed_at,omitempty"`
 	ClaimToken string     `bson:"claim_token,omitempty"`
@@ -245,7 +248,7 @@ func ReserveDraft(c context.Context, r DraftRequest) (*DraftReservation, error) 
 			if existing.RecordID != r.RecordID {
 				return nil, ErrDraftExists
 			}
-			d, err := renewDraft(c, existing.ID, r.UserID, r.TTL)
+			d, err := renewDraft(c, existing.ID, r.UserID, r.TTL, false)
 			if errors.Is(err, ErrDraftInvalid) {
 				continue // it expired between the read and the renew
 			}
@@ -297,11 +300,11 @@ func insertDraft(c context.Context, r DraftRequest) (*DraftReservation, error) {
 	return d, nil
 }
 
-func renewDraft(c context.Context, id, userID string, ttl time.Duration) (*DraftReservation, error) {
+func renewDraft(c context.Context, id, userID string, ttl time.Duration, saved bool) (*DraftReservation, error) {
 	var d DraftReservation
 	err := database.Db.Collection(draftReservationCollection).FindOneAndUpdate(c,
 		bson.D{{Key: "_id", Value: id}, {Key: "user_id", Value: userID}, {Key: "expires_at", Value: bson.D{{Key: "$gt", Value: time.Now()}}}},
-		bson.D{{Key: "$set", Value: bson.D{{Key: "expires_at", Value: time.Now().Add(ttl)}}}},
+		bson.D{{Key: "$set", Value: renewFields(ttl, saved)}},
 		options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&d)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, ErrDraftInvalid
@@ -312,13 +315,25 @@ func renewDraft(c context.Context, id, userID string, ttl time.Duration) (*Draft
 	return &d, nil
 }
 
-// RenewDraft restarts the expiry of a user's live reservation: saving or uploading in the draft.
+// renewFields is what a renewal sets: the new expiry, and for a save the save time.
+// Times are millisecond precision, as stored.
+func renewFields(ttl time.Duration, saved bool) bson.D {
+	now := time.Now()
+	fields := bson.D{{Key: "expires_at", Value: now.Add(ttl)}}
+	if saved {
+		fields = append(fields, bson.E{Key: "last_saved_at", Value: now.Truncate(time.Millisecond)})
+	}
+	return fields
+}
+
+// RenewDraft restarts the expiry of a user's live reservation and records the save: saving or
+// uploading in the draft.
 // An expired, missing, or someone else's reservation is ErrDraftInvalid.
 func RenewDraft(c context.Context, id, userID string, ttl time.Duration) (*DraftReservation, error) {
 	if ttl <= 0 {
 		return nil, errors.New("a draft needs a positive lifetime")
 	}
-	return renewDraft(c, id, userID, ttl)
+	return renewDraft(c, id, userID, ttl, true)
 }
 
 // ReleaseDraft deletes a user's reservation: the draft was submitted or discarded, or the notice
