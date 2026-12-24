@@ -1,6 +1,7 @@
 package data
 
 import (
+	"context"
 	"time"
 
 	"github.com/sweetrpg/catalog-objects.go/models"
@@ -112,5 +113,54 @@ func (s *FirstPublicationTestSuite) TestPreviewReportsChangedCredits() {
 		require.NoError(s.T(), err)
 		assert.True(s.T(), p.CreditsChanged)
 		assert.Equal(s.T(), int64(0), s.planCount(id))
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestPreviewShowsChosenStagedImagesUnderTheirLiveIDs() {
+	t, ctx := s.T(), s.T().Context()
+	var typ firstPublicationType
+	for _, candidate := range firstPublicationTypes() {
+		if candidate.name == "volume" {
+			typ = candidate
+		}
+	}
+	id := s.liveRecord(typ)
+	now := time.Now()
+	for i, by := range []string{"bob", "cora"} {
+		s.addEdit(typ, id, i+2, 1, by, "", now.Add(time.Duration(i)*time.Second))
+		_, err := database.Db.Collection(typ.versionCollection).UpdateOne(ctx, bson.M{"record_id": id, "version": i + 2},
+			bson.M{"$set": bson.M{"notes": s.versionDocAt(typ, id, 1)["notes"], "staged_cover_asset_id": by + "-cover",
+				"staged_sample_asset_ids": []string{by + "-s0", by + "-s1"}}})
+		require.NoError(t, err)
+	}
+	req := s.reviewRequest(1, 2, 3)
+	req.Picks = []Pick{{Field: "cover_asset_id", Option: 0}, {Field: "sample_asset_ids", Option: 1}}
+	p, err := PreviewCombinedReview(ctx, "volume", id, req)
+	require.NoError(t, err)
+	assert.Equal(t, "bob-cover", p.CoverFrom)
+	assert.Equal(t, []string{"cora-s0", "cora-s1"}, p.SamplesFrom)
+	got := map[string]any{}
+	for _, r := range p.Result {
+		if r.Field == "cover_asset_id" || r.Field == "sample_asset_ids" {
+			got[r.Field+"/"+r.Key] = r.Content
+		}
+	}
+	assert.Equal(t, id, got["cover_asset_id/"])
+	assert.Equal(t, []string{id + "-0", id + "-1"}, got["sample_asset_ids/"])
+	assert.Equal(t, int64(0), s.planCount(id))
+}
+
+func (s *FirstPublicationTestSuite) TestPreviewRefusesAnotherCallersRecordClaimButNotItsOwn() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		s.twoEdits(typ, id)
+		token, err := ClaimRecord(ctx, typ.name, id, "someone")
+		require.NoError(s.T(), err)
+		s.T().Cleanup(func() { _ = ReleaseRecordClaim(context.WithoutCancel(ctx), typ.name, id, token) })
+
+		_, err = PreviewCombinedReview(ctx, typ.name, id, s.reviewRequest(1, 2, 3))
+		assert.ErrorIs(s.T(), err, ErrReviewInProgress, "someone else's claim")
+		_, err = PreviewCombinedReview(ContextWithClaim(ctx, token), typ.name, id, s.reviewRequest(1, 2, 3))
+		assert.NoError(s.T(), err, "the caller's own claim")
 	})
 }

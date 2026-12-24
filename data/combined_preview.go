@@ -86,12 +86,13 @@ func PreviewCombinedReview(c context.Context, entityType, recordID string, req C
 }
 
 // checkUnclaimed is ErrReviewInProgress while a plan, a record claim, or a claim on one of the
-// submitted versions would stop the real review from starting. Token "" matches no holder.
+// submitted versions would stop the real review from starting. A record claim the caller holds
+// (see ContextWithClaim) is its own; a plan never is.
 func checkUnclaimed(c context.Context, ct combinedType, entityType, recordID string, versions []int) error {
 	if err := checkNoOtherCombinedPlan(c, entityType, recordID, ""); err != nil {
 		return err
 	}
-	if err := checkNoOtherRecordClaim(c, entityType, recordID, ""); err != nil {
+	if err := checkNoOtherRecordClaim(c, entityType, recordID, heldClaim(c)); err != nil {
 		return err
 	}
 	n, err := database.Db.Collection(ct.versionCollection).CountDocuments(c, bson.D{{Key: "record_id", Value: recordID},
