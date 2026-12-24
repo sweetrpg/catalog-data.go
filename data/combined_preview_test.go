@@ -64,7 +64,7 @@ func (s *FirstPublicationTestSuite) TestPreviewRefusesAStaleRequestAndAMissingCh
 	})
 }
 
-func (s *FirstPublicationTestSuite) TestPreviewRefusesABadPickAndAMissingMode() {
+func (s *FirstPublicationTestSuite) TestPreviewRefusesABadPick() {
 	s.eachTypeLive(func(typ firstPublicationType, id string) {
 		s.twoEdits(typ, id)
 		req := s.reviewRequest(1, 2, 3)
@@ -72,8 +72,8 @@ func (s *FirstPublicationTestSuite) TestPreviewRefusesABadPickAndAMissingMode() 
 		_, err := PreviewCombinedReview(s.T().Context(), typ.name, id, req)
 		assert.ErrorIs(s.T(), err, ErrBadChoice)
 		req.Picks = []Pick{{Field: "notes", Option: PickKeep}}
-		_, err = PreviewCombinedReview(s.T().Context(), typ.name, id, req)
-		assert.ErrorIs(s.T(), err, ErrModeRequired)
+		_, err = ApplyCombinedReview(s.T().Context(), typ.name, id, req)
+		assert.ErrorIs(s.T(), err, ErrModeRequired, "the decision still needs a mode")
 	})
 }
 
@@ -164,5 +164,31 @@ func (s *FirstPublicationTestSuite) TestPreviewRefusesAnotherCallersRecordClaimB
 		assert.ErrorIs(s.T(), err, ErrReviewInProgress, "someone else's claim")
 		_, err = PreviewCombinedReview(ContextWithClaim(ctx, token), typ.name, id, s.reviewRequest(1, 2, 3))
 		assert.NoError(s.T(), err, "the caller's own claim")
+	})
+}
+
+func (s *FirstPublicationTestSuite) TestPreviewMarksASubmissionThatNeedsAMode() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		s.twoEdits(typ, id)
+		req := s.reviewRequest(1, 2, 3)
+		req.Picks = []Pick{{Field: "notes", Option: PickKeep}}
+		p, err := PreviewCombinedReview(ctx, typ.name, id, req)
+		require.NoError(s.T(), err)
+		require.Len(s.T(), p.Submissions, 2)
+		for _, sub := range p.Submissions {
+			assert.Equal(s.T(), StateNeedsMode, sub.State)
+		}
+		assert.Equal(s.T(), int64(0), s.planCount(id))
+
+		req.Modes = map[int]RejectMode{2: ModeReturn}
+		p, err = PreviewCombinedReview(ctx, typ.name, id, req)
+		require.NoError(s.T(), err)
+		states := map[string]string{}
+		for _, sub := range p.Submissions {
+			states[sub.ID] = string(sub.State)
+		}
+		assert.Equal(s.T(), "returned", states["2"])
+		assert.Equal(s.T(), string(StateNeedsMode), states["3"])
 	})
 }

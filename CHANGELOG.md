@@ -1,4 +1,11 @@
 
+## 0.34.0 - 2026-12-24
+
+### Added
+- Preview marks submissions that need a reject mode
+
+
+
 ## 0.33.0 - 2026-12-24
 
 ### Added
