@@ -35,32 +35,19 @@ func ListEditedRecords(c context.Context, entityType string, start int64, limit 
 		return nil, 0, fmt.Errorf("%w %q", ErrUnknownEntityType, entityType)
 	}
 	start, limit = pageWindow(start, limit)
-	filter, err := excludeSoftDeleted(c, ct.metaCollection, bson.D{
-		{Key: "state", Value: "submitted"}, {Key: "base_version", Value: bson.D{{Key: "$ne", Value: nil}}}})
+	match, group, err := editedStages(c, ct)
 	if err != nil {
 		return nil, 0, err
 	}
 	coll := database.Db.Collection(ct.versionCollection)
-	// ponytail: the state+submitted_at index narrows this to submitted versions, which are few at
-	// any time; add {state, base_version, record_id} if the queue ever grows to tens of thousands.
-	group := bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$record_id"},
-		{Key: "n", Value: bson.D{{Key: "$sum", Value: 1}}}, {Key: "oldest", Value: bson.D{{Key: "$min", Value: "$submitted_at"}}}}}}
-	match := bson.D{{Key: "$match", Value: filter}}
-
-	var counted []struct {
-		N int64 `bson:"n"`
-	}
-	cur, err := coll.Aggregate(c, bson.A{match, group, bson.D{{Key: "$count", Value: "n"}}})
+	total, err := countEdited(c, ct, match, group)
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := cur.All(c, &counted); err != nil {
-		return nil, 0, err
-	}
-	if len(counted) == 0 {
+	if total == 0 {
 		return []EditedRecord{}, 0, nil
 	}
-	cur, err = coll.Aggregate(c, bson.A{match, group,
+	cur, err := coll.Aggregate(c, bson.A{match, group,
 		bson.D{{Key: "$sort", Value: bson.D{{Key: "oldest", Value: 1}, {Key: "_id", Value: 1}}}},
 		bson.D{{Key: "$skip", Value: start}}, bson.D{{Key: "$limit", Value: limit}}},
 		options.Aggregate().SetAllowDiskUse(true))
@@ -76,7 +63,7 @@ func ListEditedRecords(c context.Context, entityType string, start int64, limit 
 		return nil, 0, err
 	}
 	if len(groups) == 0 {
-		return []EditedRecord{}, counted[0].N, nil
+		return []EditedRecord{}, total, nil
 	}
 	out := make([]EditedRecord, len(groups))
 	ids := bson.A{}
@@ -87,7 +74,7 @@ func ListEditedRecords(c context.Context, entityType string, start int64, limit 
 	if err := fillEdited(c, ct, entityType, out, ids); err != nil {
 		return nil, 0, err
 	}
-	return out, counted[0].N, nil
+	return out, total, nil
 }
 
 // fillEdited adds each record's current version, name, and unfinished flag.
@@ -153,4 +140,60 @@ func fillEdited(c context.Context, ct combinedType, entityType string, out []Edi
 		out[i].Name, out[i].Unfinished = names[out[i].RecordID], unfinished[out[i].RecordID]
 	}
 	return nil
+}
+
+// editedStages are the pipeline stages that make one group per published, non-deleted record with
+// a submitted edit.
+// ponytail: the state+submitted_at index narrows this to submitted versions, which are few at
+// any time; add {state, base_version, record_id} if the queue ever grows to tens of thousands.
+func editedStages(c context.Context, ct combinedType) (match, group bson.D, err error) {
+	filter, err := excludeSoftDeleted(c, ct.metaCollection, bson.D{
+		{Key: "state", Value: "submitted"}, {Key: "base_version", Value: bson.D{{Key: "$ne", Value: nil}}}})
+	if err != nil {
+		return nil, nil, err
+	}
+	group = bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$record_id"},
+		{Key: "n", Value: bson.D{{Key: "$sum", Value: 1}}}, {Key: "oldest", Value: bson.D{{Key: "$min", Value: "$submitted_at"}}}}}}
+	return bson.D{{Key: "$match", Value: filter}}, group, nil
+}
+
+func countEdited(c context.Context, ct combinedType, match, group bson.D) (int64, error) {
+	cur, err := database.Db.Collection(ct.versionCollection).Aggregate(c, bson.A{match, group, bson.D{{Key: "$count", Value: "n"}}})
+	if err != nil {
+		return 0, err
+	}
+	var counted []struct {
+		N int64 `bson:"n"`
+	}
+	if err := cur.All(c, &counted); err != nil || len(counted) == 0 {
+		return 0, err
+	}
+	return counted[0].N, nil
+}
+
+// EditedCounts is how many published records of each type have submitted edits.
+type EditedCounts struct {
+	Volume    int64
+	Publisher int64
+	Studio    int64
+	Person    int64
+	License   int64
+}
+
+// CountEditedRecords counts, per type, the records ListEditedRecords would list. It reads no
+// records, only counts. The caller must be a reviewer.
+func CountEditedRecords(c context.Context) (*EditedCounts, error) {
+	var out EditedCounts
+	for entityType, dest := range map[string]*int64{"volume": &out.Volume, "publisher": &out.Publisher,
+		"studio": &out.Studio, "person": &out.Person, "license": &out.License} {
+		ct := combinedTypes[entityType]
+		match, group, err := editedStages(c, ct)
+		if err != nil {
+			return nil, err
+		}
+		if *dest, err = countEdited(c, ct, match, group); err != nil {
+			return nil, fmt.Errorf("count edited %s: %w", entityType, err)
+		}
+	}
+	return &out, nil
 }

@@ -136,3 +136,36 @@ func (s *FirstPublicationTestSuite) TestEditedRecordsListsAnEditBasedOnAnArchive
 		assert.Equal(s.T(), 1, it.Submissions)
 	})
 }
+
+func editedCount(c *EditedCounts, typeName string) int64 {
+	return map[string]int64{"volume": c.Volume, "publisher": c.Publisher, "studio": c.Studio, "person": c.Person, "license": c.License}[typeName]
+}
+
+func (s *FirstPublicationTestSuite) TestEditedCountsMatchTheListTotalsAndIgnoreNewAndDeletedRecords() {
+	s.eachTypeLive(func(typ firstPublicationType, id string) {
+		ctx := s.T().Context()
+		before, err := CountEditedRecords(ctx)
+		require.NoError(s.T(), err)
+
+		s.addEdit(typ, id, 2, 1, "bob", "b", time.Now())
+		s.addEdit(typ, id, 3, 1, "cora", "c", time.Now())
+		after, err := CountEditedRecords(ctx)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), editedCount(before, typ.name)+1, editedCount(after, typ.name), "one record, however many edits")
+
+		_, total, err := ListEditedRecords(ctx, typ.name, 0, 1)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), total, editedCount(after, typ.name), "the count is the list's total")
+
+		s.pending(typ)
+		withNew, err := CountEditedRecords(ctx)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), editedCount(after, typ.name), editedCount(withNew, typ.name), "a new record is not an edit")
+
+		_, err = database.Db.Collection(typ.metaCollection).UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$set": bson.M{"deleted_at": time.Now()}})
+		require.NoError(s.T(), err)
+		deleted, err := CountEditedRecords(ctx)
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), editedCount(before, typ.name), editedCount(deleted, typ.name), "a deleted record is not counted")
+	})
+}
