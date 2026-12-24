@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -9,6 +10,9 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
+
+// ErrUnknownEntityType is returned for an entity type with no combined review.
+var ErrUnknownEntityType = errors.New("unknown entity type")
 
 // EditedRecord is a published record with at least one submitted edit awaiting review.
 type EditedRecord struct {
@@ -18,7 +22,8 @@ type EditedRecord struct {
 	// Submissions counts the submitted edits; OldestSubmittedAt is the earliest of them.
 	Submissions       int
 	OldestSubmittedAt time.Time
-	// Unfinished is true while a combined review of the record has a stored plan.
+	// Unfinished is true while any combined plan is stored for the record. A held plan whose
+	// submissions already closed is gone, so the record drops out of the list with them.
 	Unfinished bool
 }
 
@@ -27,7 +32,7 @@ type EditedRecord struct {
 func ListEditedRecords(c context.Context, entityType string, start int64, limit int) ([]EditedRecord, int64, error) {
 	ct, ok := combinedTypes[entityType]
 	if !ok {
-		return nil, 0, fmt.Errorf("unknown entity type %q", entityType)
+		return nil, 0, fmt.Errorf("%w %q", ErrUnknownEntityType, entityType)
 	}
 	start, limit = pageWindow(start, limit)
 	filter, err := excludeSoftDeleted(c, ct.metaCollection, bson.D{
@@ -36,6 +41,8 @@ func ListEditedRecords(c context.Context, entityType string, start int64, limit 
 		return nil, 0, err
 	}
 	coll := database.Db.Collection(ct.versionCollection)
+	// ponytail: the state+submitted_at index narrows this to submitted versions, which are few at
+	// any time; add {state, base_version, record_id} if the queue ever grows to tens of thousands.
 	group := bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$record_id"},
 		{Key: "n", Value: bson.D{{Key: "$sum", Value: 1}}}, {Key: "oldest", Value: bson.D{{Key: "$min", Value: "$submitted_at"}}}}}}
 	match := bson.D{{Key: "$match", Value: filter}}
@@ -55,7 +62,8 @@ func ListEditedRecords(c context.Context, entityType string, start int64, limit 
 	}
 	cur, err = coll.Aggregate(c, bson.A{match, group,
 		bson.D{{Key: "$sort", Value: bson.D{{Key: "oldest", Value: 1}, {Key: "_id", Value: 1}}}},
-		bson.D{{Key: "$skip", Value: start}}, bson.D{{Key: "$limit", Value: limit}}})
+		bson.D{{Key: "$skip", Value: start}}, bson.D{{Key: "$limit", Value: limit}}},
+		options.Aggregate().SetAllowDiskUse(true))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -67,20 +75,23 @@ func ListEditedRecords(c context.Context, entityType string, start int64, limit 
 	if err := cur.All(c, &groups); err != nil {
 		return nil, 0, err
 	}
+	if len(groups) == 0 {
+		return []EditedRecord{}, counted[0].N, nil
+	}
 	out := make([]EditedRecord, len(groups))
 	ids := bson.A{}
 	for i, g := range groups {
 		out[i] = EditedRecord{Type: entityType, RecordID: g.ID, Submissions: g.N, OldestSubmittedAt: g.Oldest}
 		ids = append(ids, g.ID)
 	}
-	if err := fillEdited(c, ct, out, ids); err != nil {
+	if err := fillEdited(c, ct, entityType, out, ids); err != nil {
 		return nil, 0, err
 	}
 	return out, counted[0].N, nil
 }
 
 // fillEdited adds each record's current version, name, and unfinished flag.
-func fillEdited(c context.Context, ct combinedType, out []EditedRecord, ids bson.A) error {
+func fillEdited(c context.Context, ct combinedType, entityType string, out []EditedRecord, ids bson.A) error {
 	var metas []struct {
 		ID      string `bson:"_id"`
 		Current int    `bson:"current_version"`
@@ -107,6 +118,7 @@ func fillEdited(c context.Context, ct combinedType, out []EditedRecord, ids bson
 		Name     string `bson:"name"`
 		Title    string `bson:"title"`
 	}
+	titled := entityType == "volume" || entityType == "license"
 	cur, err = database.Db.Collection(ct.versionCollection).Find(c, bson.D{{Key: "$or", Value: pairs}},
 		options.Find().SetProjection(bson.D{{Key: "record_id", Value: 1}, {Key: "name", Value: 1}, {Key: "title", Value: 1}}))
 	if err != nil {
@@ -117,12 +129,15 @@ func fillEdited(c context.Context, ct combinedType, out []EditedRecord, ids bson
 	}
 	names := map[string]string{}
 	for _, v := range live {
-		names[v.RecordID] = v.Name + v.Title
+		names[v.RecordID] = v.Name
+		if titled {
+			names[v.RecordID] = v.Title
+		}
 	}
 	var plans []struct {
 		RecordID string `bson:"record_id"`
 	}
-	cur, err = database.Db.Collection(combinedPlanCollection).Find(c, bson.D{{Key: "type", Value: out[0].Type},
+	cur, err = database.Db.Collection(combinedPlanCollection).Find(c, bson.D{{Key: "type", Value: entityType},
 		{Key: "record_id", Value: bson.D{{Key: "$in", Value: ids}}}}, options.Find().SetProjection(bson.D{{Key: "record_id", Value: 1}}))
 	if err != nil {
 		return err
