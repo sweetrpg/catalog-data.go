@@ -1,4 +1,11 @@
 
+## 0.37.0 - 2026-12-24
+
+### Added
+- Count published records that have submitted edits
+
+
+
 ## 0.36.0 - 2026-12-24
 
 ### Added
