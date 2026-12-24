@@ -262,7 +262,7 @@ func (p *combinedPlanDoc) submittedRefs() []VersionRef {
 // buildCombinedPlan reads the record, checks the request against it, resolves the decision, and
 // returns the plan to store. It writes nothing.
 func buildCombinedPlan(c context.Context, ct combinedType, entityType, recordID string, req CombinedRequest) (*combinedPlanDoc, error) {
-	r, err := resolveCombined(c, ct, entityType, recordID, req)
+	r, err := resolveCombined(c, ct, entityType, recordID, req, false)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +278,8 @@ type resolvedCombined struct {
 }
 
 // resolveCombined checks the request against the record and resolves the decision. It writes nothing.
-func resolveCombined(c context.Context, ct combinedType, entityType, recordID string, req CombinedRequest) (*resolvedCombined, error) {
+// lenient is for a preview: see CombinedPlan.resolve.
+func resolveCombined(c context.Context, ct combinedType, entityType, recordID string, req CombinedRequest, lenient bool) (*resolvedCombined, error) {
 	if entityType == "volume" && (req.CurrentCredits == nil || req.ExpectedCredits == nil) {
 		return nil, ErrCurrentCreditsRequired
 	}
@@ -315,7 +316,7 @@ func resolveCombined(c context.Context, ct combinedType, entityType, recordID st
 	for v, m := range req.Modes {
 		modes[strconv.Itoa(v)] = m
 	}
-	res, err := cp.Resolve(picks, modes)
+	res, err := cp.resolve(picks, modes, lenient)
 	if err != nil {
 		return nil, err
 	}

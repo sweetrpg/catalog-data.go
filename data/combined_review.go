@@ -255,9 +255,19 @@ type Resolution struct {
 	Submissions []SubmissionResult
 }
 
+// StateNeedsMode is the state a preview reports for a submission with nothing applied and no
+// reject mode. It is never stored.
+const StateNeedsMode models.VersionState = "needs_mode"
+
 // Resolve applies the reviewer's picks (an index into a slot's Proposals, or PickKeep) and reject
 // modes (per submission ID).
 func (p *CombinedPlan) Resolve(picks map[slotRef]int, modes map[string]RejectMode) (*Resolution, error) {
+	return p.resolve(picks, modes, false)
+}
+
+// resolve is Resolve; with lenient, a submission that needs a mode and has none gets StateNeedsMode
+// instead of ErrModeRequired.
+func (p *CombinedPlan) resolve(picks map[slotRef]int, modes map[string]RejectMode, lenient bool) (*Resolution, error) {
 	if err := p.checkKnown(picks, modes); err != nil {
 		return nil, err
 	}
@@ -278,7 +288,9 @@ func (p *CombinedPlan) Resolve(picks map[slotRef]int, modes map[string]RejectMod
 				return nil, fmt.Errorf("submission %s has changes applied and takes no reject mode: %w", sub.ID, ErrBadChoice)
 			}
 			sr.State = models.VersionStatePartiallyAccepted
-		} else if sr.State, err = closedState(sub.ID, modes); err != nil {
+		} else if sr.State, err = closedState(sub.ID, modes); lenient && errors.Is(err, ErrModeRequired) {
+			sr.State = StateNeedsMode
+		} else if err != nil {
 			return nil, err
 		}
 		res.Submissions = append(res.Submissions, sr)
