@@ -37,8 +37,9 @@ type CombinedPreview struct {
 
 // PreviewCombinedReview resolves a decision as PlanCombinedReview does and reports the result. It
 // writes nothing and takes no claims. It refuses what PlanCombinedReview refuses without writing:
-// ErrStaleReview, ErrChoiceRequired, ErrBadChoice, ErrModeRequired, ErrCurrentCreditsRequired, and
+// ErrStaleReview, ErrChoiceRequired, ErrBadChoice, ErrCurrentCreditsRequired, and
 // ErrReviewInProgress when a plan, a record claim, or a claim on a submitted version exists.
+// A submission with nothing applied and no reject mode is not refused: its state is StateNeedsMode.
 // Deliberately not checked: the entries (req.Record and req.Entries are not read, so the caller
 // validates decisions such as entry_must_publish), a version number clash while the derived
 // version is held (ErrConcurrentAccept), and a claim taken between this call and the real one.
@@ -47,7 +48,7 @@ func PreviewCombinedReview(c context.Context, entityType, recordID string, req C
 	if !ok {
 		return nil, fmt.Errorf("unknown entity type %q", entityType)
 	}
-	r, err := resolveCombined(c, ct, entityType, recordID, req)
+	r, err := resolveCombined(c, ct, entityType, recordID, req, true)
 	if err != nil {
 		return nil, err
 	}
