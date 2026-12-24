@@ -1,4 +1,16 @@
 
+## 0.33.0 - 2026-12-24
+
+### Added
+- Preview a combined review decision
+
+
+### Fixed
+- Make the preview refuse what the real review refuses
+- Let a preview run under the caller's own record claim
+
+
+
 ## 0.32.0 - 2026-12-22
 
 ### Added
