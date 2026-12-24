@@ -396,3 +396,34 @@ func (s *FirstPublicationTestSuite) TestAnExpiredDraftStaysReadableAfterANewOne(
 		assert.Len(s.T(), list, 1)
 	})
 }
+
+func (s *FirstPublicationTestSuite) TestOnlyARenewalRecordsASave() {
+	s.eachType(func(typ firstPublicationType, _ string) {
+		ctx := s.T().Context()
+		u := s.draftUser("draft-saved")
+		first, err := s.reserve(typ, u, "rec-1", "", 0)
+		require.NoError(s.T(), err)
+		assert.Nil(s.T(), first.LastSavedAt, "creation is not a save")
+
+		again, err := s.reserve(typ, u, "rec-1", "", 0)
+		require.NoError(s.T(), err)
+		assert.Nil(s.T(), again.LastSavedAt, "reserving again is not a save")
+
+		before := time.Now().Add(-time.Second)
+		renewed, err := RenewDraft(ctx, first.ID, u, time.Hour)
+		require.NoError(s.T(), err)
+		require.NotNil(s.T(), renewed.LastSavedAt)
+		assert.True(s.T(), renewed.LastSavedAt.After(before))
+
+		reserved, err := s.reserve(typ, u, "rec-1", "", 0)
+		require.NoError(s.T(), err)
+		require.NotNil(s.T(), reserved.LastSavedAt, "reserving again keeps the save time")
+		assert.True(s.T(), reserved.LastSavedAt.Equal(*renewed.LastSavedAt))
+
+		listed, err := ListUserDrafts(ctx, typ.name, u)
+		require.NoError(s.T(), err)
+		require.Len(s.T(), listed, 1)
+		require.NotNil(s.T(), listed[0].LastSavedAt)
+		assert.True(s.T(), listed[0].LastSavedAt.Equal(*renewed.LastSavedAt))
+	})
+}
