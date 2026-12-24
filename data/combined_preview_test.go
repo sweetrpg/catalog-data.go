@@ -109,7 +109,9 @@ func (s *FirstPublicationTestSuite) TestPreviewReportsChangedCredits() {
 		_, err := database.Db.Collection(typ.versionCollection).UpdateOne(ctx, bson.M{"record_id": id, "version": 2},
 			bson.M{"$set": bson.M{"pending_credits": []models.Credit{{PersonID: "p1", Role: "author"}}}})
 		require.NoError(s.T(), err)
-		p, err := PreviewCombinedReview(ctx, typ.name, id, s.reviewRequest(1, 2))
+		req := s.reviewRequest(1, 2)
+		req.Picks = append(req.Picks, Pick{Field: "credits", Key: "p1\x00author", Option: 0})
+		p, err := PreviewCombinedReview(ctx, typ.name, id, req)
 		require.NoError(s.T(), err)
 		assert.True(s.T(), p.CreditsChanged)
 		assert.Equal(s.T(), int64(0), s.planCount(id))
