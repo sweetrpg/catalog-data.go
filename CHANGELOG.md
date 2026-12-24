@@ -1,4 +1,15 @@
 
+## 0.35.0 - 2026-12-24
+
+### Added
+- List published records that have submitted edits
+
+
+### Fixed
+- Handle paging past the end of the edited-records list
+
+
+
 ## 0.34.0 - 2026-12-24
 
 ### Added
