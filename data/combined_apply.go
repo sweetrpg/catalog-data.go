@@ -262,6 +262,23 @@ func (p *combinedPlanDoc) submittedRefs() []VersionRef {
 // buildCombinedPlan reads the record, checks the request against it, resolves the decision, and
 // returns the plan to store. It writes nothing.
 func buildCombinedPlan(c context.Context, ct combinedType, entityType, recordID string, req CombinedRequest) (*combinedPlanDoc, error) {
+	r, err := resolveCombined(c, ct, entityType, recordID, req)
+	if err != nil {
+		return nil, err
+	}
+	return storedPlan(c, ct, entityType, recordID, r.current, r.versions, r.res, r.cp, req)
+}
+
+// resolvedCombined is a request checked against the record and resolved.
+type resolvedCombined struct {
+	current  int
+	versions []int
+	cp       *CombinedPlan
+	res      *Resolution
+}
+
+// resolveCombined checks the request against the record and resolves the decision. It writes nothing.
+func resolveCombined(c context.Context, ct combinedType, entityType, recordID string, req CombinedRequest) (*resolvedCombined, error) {
 	if entityType == "volume" && (req.CurrentCredits == nil || req.ExpectedCredits == nil) {
 		return nil, ErrCurrentCreditsRequired
 	}
@@ -302,7 +319,7 @@ func buildCombinedPlan(c context.Context, ct combinedType, entityType, recordID 
 	if err != nil {
 		return nil, err
 	}
-	return storedPlan(c, ct, entityType, recordID, meta.Current, versions, res, cp, req)
+	return &resolvedCombined{current: meta.Current, versions: versions, cp: cp, res: res}, nil
 }
 
 // sameCredits compares two credit lists as sets.
