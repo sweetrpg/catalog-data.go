@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+
+	"github.com/sweetrpg/mongodb.go/database"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 // PreviewContent is one field's (or one keyed entry's) content after a review.
@@ -23,15 +26,22 @@ type CombinedPreview struct {
 	// and Promoted is 0, a derived version is made; its number is taken at publication.
 	Promoted       int
 	CreditsChanged bool
-	// Result is the record's content after the review. Staged image IDs stay staged IDs; the
-	// live IDs exist only once the review publishes.
+	// CoverFrom and SamplesFrom are the staged files the decision chooses to publish.
+	CoverFrom   string
+	SamplesFrom []string
+	// Result is the record's content after the review, with chosen staged images under the live
+	// IDs they will have.
 	Result      []PreviewContent
 	Submissions []SubmissionResult
 }
 
-// PreviewCombinedReview resolves a decision exactly as PlanCombinedReview would, and reports the
-// result. It writes nothing and takes no claims. Errors are those of PlanCombinedReview's
-// validation: ErrStaleReview, ErrChoiceRequired, ErrBadChoice, ErrModeRequired.
+// PreviewCombinedReview resolves a decision as PlanCombinedReview does and reports the result. It
+// writes nothing and takes no claims. It refuses what PlanCombinedReview refuses without writing:
+// ErrStaleReview, ErrChoiceRequired, ErrBadChoice, ErrModeRequired, ErrCurrentCreditsRequired, and
+// ErrReviewInProgress when a plan, a record claim, or a claim on a submitted version exists.
+// Deliberately not checked: the entries (req.Record and req.Entries are not read, so the caller
+// validates decisions such as entry_must_publish), a version number clash while the derived
+// version is held (ErrConcurrentAccept), and a claim taken between this call and the real one.
 func PreviewCombinedReview(c context.Context, entityType, recordID string, req CombinedRequest) (*CombinedPreview, error) {
 	ct, ok := combinedTypes[entityType]
 	if !ok {
@@ -41,9 +51,22 @@ func PreviewCombinedReview(c context.Context, entityType, recordID string, req C
 	if err != nil {
 		return nil, err
 	}
-	out := &CombinedPreview{Current: r.current, ChangesCurrent: r.res.ChangesCurrent, Submissions: r.res.Submissions}
+	if err := checkUnclaimed(c, ct, entityType, recordID, r.versions); err != nil {
+		return nil, err
+	}
+	// The plan document is only a scratch pad for what storedPlan would record.
+	scratch := &combinedPlanDoc{ID: "preview", Type: entityType, RecordID: recordID, From: r.current, To: r.current}
+	r.cp.in.staged.publishUnder(scratch, r.res)
+	out := &CombinedPreview{Current: r.current, ChangesCurrent: r.res.ChangesCurrent, Submissions: r.res.Submissions,
+		CoverFrom: scratch.CoverFrom, SamplesFrom: scratch.SamplesFrom}
 	if r.res.Promoted != "" {
+		// The ID is a submitted version number, set by Resolve.
 		out.Promoted, _ = strconv.Atoi(r.res.Promoted)
+	} else if r.res.ChangesCurrent {
+		// Builds the derived version in memory, so a current version that can't be read fails here.
+		if _, err := derivedDoc(c, ct, scratch, r.res, r.cp, entityType == "volume"); err != nil {
+			return nil, err
+		}
 	}
 	if entityType == "volume" {
 		out.CreditsChanged = !sameList(r.cp.in.Current[creditsField], r.res.Result[creditsField])
@@ -60,4 +83,21 @@ func PreviewCombinedReview(c context.Context, entityType, recordID string, req C
 		}
 	}
 	return out, nil
+}
+
+// checkUnclaimed is ErrReviewInProgress while a plan, a record claim, or a claim on one of the
+// submitted versions would stop the real review from starting. Token "" matches no holder.
+func checkUnclaimed(c context.Context, ct combinedType, entityType, recordID string, versions []int) error {
+	if err := checkNoOtherCombinedPlan(c, entityType, recordID, ""); err != nil {
+		return err
+	}
+	if err := checkNoOtherRecordClaim(c, entityType, recordID, ""); err != nil {
+		return err
+	}
+	n, err := database.Db.Collection(ct.versionCollection).CountDocuments(c, bson.D{{Key: "record_id", Value: recordID},
+		{Key: "version", Value: bson.D{{Key: "$in", Value: versions}}}, {Key: "claim", Value: bson.D{{Key: "$exists", Value: true}}}})
+	if err == nil && n > 0 {
+		err = fmt.Errorf("%s %s: %w", entityType, recordID, ErrReviewInProgress)
+	}
+	return err
 }
