@@ -144,8 +144,6 @@ func fillEdited(c context.Context, ct combinedType, entityType string, out []Edi
 
 // editedStages are the pipeline stages that make one group per published, non-deleted record with
 // a submitted edit.
-// ponytail: the state+submitted_at index narrows this to submitted versions, which are few at
-// any time; add {state, base_version, record_id} if the queue ever grows to tens of thousands.
 func editedStages(c context.Context, ct combinedType) (match, group bson.D, err error) {
 	filter, err := excludeSoftDeleted(c, ct.metaCollection, bson.D{
 		{Key: "state", Value: "submitted"}, {Key: "base_version", Value: bson.D{{Key: "$ne", Value: nil}}}})
@@ -157,6 +155,10 @@ func editedStages(c context.Context, ct combinedType) (match, group bson.D, err 
 	return bson.D{{Key: "$match", Value: filter}}, group, nil
 }
 
+// countEdited counts the groups the match and group stages produce, which is the number of
+// records with a submitted edit, without reading the records.
+// ponytail: the state+submitted_at index narrows this to submitted versions, which are few at
+// any time; add {state, base_version, record_id} if the queue ever grows to tens of thousands.
 func countEdited(c context.Context, ct combinedType, match, group bson.D) (int64, error) {
 	cur, err := database.Db.Collection(ct.versionCollection).Aggregate(c, bson.A{match, group, bson.D{{Key: "$count", Value: "n"}}})
 	if err != nil {
@@ -184,15 +186,19 @@ type EditedCounts struct {
 // records, only counts. The caller must be a reviewer.
 func CountEditedRecords(c context.Context) (*EditedCounts, error) {
 	var out EditedCounts
-	for entityType, dest := range map[string]*int64{"volume": &out.Volume, "publisher": &out.Publisher,
-		"studio": &out.Studio, "person": &out.Person, "license": &out.License} {
-		ct := combinedTypes[entityType]
+	targets := []struct {
+		entityType string
+		dest       *int64
+	}{{"volume", &out.Volume}, {"publisher", &out.Publisher}, {"studio", &out.Studio},
+		{"person", &out.Person}, {"license", &out.License}}
+	for _, t := range targets {
+		ct := combinedTypes[t.entityType]
 		match, group, err := editedStages(c, ct)
 		if err != nil {
 			return nil, err
 		}
-		if *dest, err = countEdited(c, ct, match, group); err != nil {
-			return nil, fmt.Errorf("count edited %s: %w", entityType, err)
+		if *t.dest, err = countEdited(c, ct, match, group); err != nil {
+			return nil, fmt.Errorf("count edited %s: %w", t.entityType, err)
 		}
 	}
 	return &out, nil
